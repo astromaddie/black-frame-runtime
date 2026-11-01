@@ -2196,7 +2196,7 @@ swap:
 #include <pthread.h>
 #include <time.h>
 
-enum { Q_WRAP = 0, Q_DRAW = 1, Q_CLEAR = 2, Q_FLIP = 3 };
+enum { Q_WRAP = 0, Q_DRAW = 1, Q_CLEAR = 2, Q_FLIP = 3, Q_SYNC = 4 };
 typedef struct { uint32_t type, size, nreg, nprog, nconst, pad[3]; } QHdr;
 typedef struct { uint32_t idx, pad[3]; uint32_t w[16]; } QRegChunk;   /* 64 B of shadow */
 typedef struct { uint32_t idx, pad[3]; uint32_t w[4]; } QRow;         /* 16 B row */
@@ -2216,6 +2216,8 @@ static int s_q_on;
 static uint8_t *s_q;
 static size_t s_q_head, s_q_tail;               /* bytes written / read, ever */
 static int s_q_consumer_waits, s_q_producer_waits, s_q_flips;
+static uint32_t s_q_sync_issued;
+static volatile uint32_t s_q_sync_completed, s_q_sync_result;
 static pthread_mutex_t s_q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_q_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t s_q_dropped;
@@ -2471,6 +2473,27 @@ static void q_flip(void)
     q_publish(size);
 }
 
+/* GL calls are synchronous with respect to the command stream, but driver
+ * errors/context loss must not be reported as a completed guest fence. */
+static int gl_finish_for_semaphore(void)
+{
+    GLenum error;
+
+    if (s_state == 0)
+        return 1; /* No GL work has been issued. */
+    if (s_state < 0)
+        return 0;
+    glFinish();
+    error = glGetError();
+    if (error != GL_NO_ERROR) {
+        fprintf(stderr, "  [GL] semaphore sync failed: glGetError 0x%04X\n",
+                (unsigned)error);
+        s_state = -1;
+        return 0;
+    }
+    return 1;
+}
+
 static void *q_gl_thread(void *arg)
 {
     extern void xbox_nx_spread_thread(void);
@@ -2531,6 +2554,12 @@ static void *q_gl_thread(void *arg)
             } else if (h->type == Q_FLIP) {
                 gl_flip();
                 __atomic_sub_fetch(&s_q_flips, 1, __ATOMIC_ACQ_REL);
+            } else if (h->type == Q_SYNC) {
+                int sync_ok = gl_finish_for_semaphore();
+                __atomic_store_n(&s_q_sync_result, (uint32_t)sync_ok,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&s_q_sync_completed, h->pad[0],
+                                 __ATOMIC_RELEASE);
             }
         }
         __atomic_store_n(&s_q_tail, s_q_tail + h->size, __ATOMIC_SEQ_CST);
@@ -2573,12 +2602,44 @@ static int q_start(void)
     return 1;
 }
 
+/* The threaded backend must retire all earlier records on its context thread
+ * before the guest can observe a semaphore release and recycle their inputs. */
+static int gl_semaphore_sync(void)
+{
+    if (!s_q_on)
+        return gl_finish_for_semaphore();
+
+    uint32_t seq = ++s_q_sync_issued;
+    uint64_t give_up = q_now_ns() + 2000000000ull;
+    QHdr *rec = (QHdr *)q_reserve(sizeof(QHdr));
+    memset(rec, 0, sizeof(*rec));
+    rec->type = Q_SYNC;
+    rec->size = sizeof(*rec);
+    rec->pad[0] = seq;
+    q_publish(sizeof(*rec));
+
+    pthread_mutex_lock(&s_q_lock);
+    s_q_producer_waits = 1;
+    while (__atomic_load_n(&s_q_sync_completed, __ATOMIC_ACQUIRE) != seq &&
+           q_now_ns() < give_up)
+        q_timed_wait();
+    int completed = __atomic_load_n(&s_q_sync_completed, __ATOMIC_ACQUIRE) == seq;
+    s_q_producer_waits = 0;
+    pthread_mutex_unlock(&s_q_lock);
+    if (!completed) {
+        fprintf(stderr, "  [GL] semaphore sync timed out waiting for render thread\n");
+        return 0;
+    }
+    return __atomic_load_n(&s_q_sync_result, __ATOMIC_ACQUIRE) != 0;
+}
+
 static Nv2aBackend s_backend_q = {
     q_clear,
     NULL,
     q_flip,
     q_draw,
     NV2A_BACKEND_RAW_DIRECT,
+    gl_semaphore_sync,
 };
 
 static const Nv2aBackend s_backend_gl = {
@@ -2587,6 +2648,7 @@ static const Nv2aBackend s_backend_gl = {
     gl_flip,
     gl_draw_raw,
     NV2A_BACKEND_RAW_DIRECT,
+    gl_semaphore_sync,
 };
 
 void nv2a_gl_install(void)

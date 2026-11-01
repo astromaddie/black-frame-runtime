@@ -32,10 +32,13 @@
 #include <time.h>
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
+#include "nv2a_semaphore.h"
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
 #include "../d3d/d3d8_swizzle.h"
 #include "nv2a_backend.h"
+
+static const Nv2aBackend *s_backend;
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
@@ -438,9 +441,42 @@ static uint8_t s_reg_dirty[0x2000 / 64] = { [0 ... 0x2000 / 64 - 1] = 1 };
 uint8_t *nv2a_pb_reg_dirty(void) { return s_reg_dirty; }
 static float reg_f(uint32_t method) { float f; memcpy(&f, &s_reg[method / 4], 4); return f; }
 
-static uint32_t s_sem_va;
+static Nv2aSemaphoreState s_semaphore;
 static uint32_t s_vtx_epoch;            /* Nv2aRawBatch.vtx_epoch */
-void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
+void nv2a_pb_set_semaphore_target(uint32_t guest_va)
+{
+    s_semaphore.override_guest_va = guest_va;
+}
+
+static volatile uint8_t *semaphore_guest_pointer(void *opaque,
+                                                uint32_t guest_va,
+                                                size_t bytes)
+{
+    uint8_t *mem = (uint8_t *)opaque;
+    uint64_t end = (uint64_t)guest_va + bytes;
+
+    if (guest_va >= XBOX_CONTIG_BASE) {
+        if (end > (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
+            return NULL;
+    } else if (end > xbox_GetMappedSize()) {
+        return NULL;
+    }
+    return mem + guest_va;
+}
+
+static int semaphore_physical_is_contiguous(void *opaque, uint32_t physical)
+{
+    (void)opaque;
+    return xbox_ContiguousIsPhysical(physical);
+}
+
+static int semaphore_sync_before_release(void *opaque)
+{
+    (void)opaque;
+    if (s_backend && s_backend->semaphore_sync)
+        return s_backend->semaphore_sync();
+    return 1; /* The built-in software executor completes writes synchronously. */
+}
 
 /* ── RECOMP_LAT_TRACE (nv2a_backend.h) ── */
 uint32_t (*recomp_lat_game_seq)(void);
@@ -1101,8 +1137,6 @@ static void raster_triangle(const float a[2], const float b[2],
                             const float uv[3][2]);
 
 /* ── Render back end (nv2a_backend.h) ───────────────────────── */
-
-static const Nv2aBackend *s_backend;
 
 void nv2a_backend_register(const Nv2aBackend *backend)
 {
@@ -4261,16 +4295,28 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         if (shown++ < 20)
             fprintf(stderr, "  [GPU] back-light method 0x%04X = 0x%08X\n", method, param);
     }
-    /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
-     * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
-     * held 0xFF000000 at times, which put the write outside guest memory). */
-    if (method == 0x1D70)
+    if (subch == 0 && method == 0x1D70)
         s_vtx_epoch++;
-    if (method == 0x1D70 && s_sem_va) {
+    if (method == NV2A_SEMAPHORE_METHOD_CONTEXT_DMA ||
+        method == NV2A_SEMAPHORE_METHOD_OFFSET ||
+        method == NV2A_SEMAPHORE_METHOD_RELEASE) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
-        *(volatile uint32_t *)(mem + s_sem_va) = param;
-        recomp_lat_sem(param);
-        return;
+        Nv2aSemaphoreBus bus = {
+            .opaque = mem,
+            .aperture = (volatile const uint8_t *)(mem + 0xFD000000u),
+            .aperture_size = 0x00800000u,
+            .guest_pointer = semaphore_guest_pointer,
+            .physical_is_contiguous = semaphore_physical_is_contiguous,
+            .sync_before_release = semaphore_sync_before_release,
+        };
+        int release_written = 0;
+        int handled = nv2a_semaphore_method(&s_semaphore, &bus, subch,
+                                            method, param, &release_written);
+        if (handled) {
+            if (release_written)
+                recomp_lat_sem(param);
+            return;
+        }
     }
     /* The pattern object's SET_MONOCHROME_COLOR0 (0x0310) latches into
      * NV_PGRAPH_PATT_COLOR0 (0xFD400B10), and stock XDK D3D uses exactly that

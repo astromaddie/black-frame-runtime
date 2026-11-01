@@ -171,6 +171,10 @@ typedef struct {
     void (*draw_raw)(const Nv2aRawBatch *b);
     /* NV2A_BACKEND_* bits. */
     uint32_t flags;
+    /* Drain work submitted before a guest Kelvin semaphore release. Return
+     * nonzero only when prior work completed. NULL is valid only for backends
+     * whose draw/clear calls complete synchronously. */
+    int (*semaphore_sync)(void);
 } Nv2aBackend;
 
 /* draw_raw takes attributes in their stored format (Nv2aRawBatch.attr_direct).

@@ -310,7 +310,7 @@ static void frame_begin(void)
 }
 
 /* Space in this frame's ring: returns the offset, *ptr the mapping. */
-static void flush_frame_wait(void);
+static int flush_frame_wait(void);
 static VkDeviceSize ring_alloc(VkDeviceSize size, VkDeviceSize align, void **ptr)
 {
     VkDeviceSize at = (s_f->ring_off + align - 1) & ~(align - 1);
@@ -320,7 +320,10 @@ static VkDeviceSize ring_alloc(VkDeviceSize size, VkDeviceSize align, void **ptr
         static int warned;
         if (!warned++)
             LOGE("frame ring (%u MB) full: flushing mid-frame\n", RING_BYTES >> 20);
-        flush_frame_wait();
+        if (!flush_frame_wait()) {
+            *ptr = NULL;
+            return 0;
+        }
         at = 0;
         if (size > RING_BYTES) {
             *ptr = NULL;
@@ -369,6 +372,7 @@ static int st_on(void)
 }
 static uint32_t s_ident_seq;            /* VkSurf / VkDepthBuf identities */
 static uint32_t s_flush_seq;            /* flush_frame_wait calls (ring resets) */
+static void pend_flush(void);
 
 #define VK_MAX_SURF 32
 #define VK_MAX_DEPTH 16
@@ -2799,30 +2803,76 @@ static int ready(void)
     return 1;
 }
 
-/* Submit what is recorded and wait for it, then keep recording in the same
- * frame (ring full). */
-static void flush_frame_wait(void)
+/* Submit recorded work and wait, then keep recording in the same frame. */
+static int flush_frame_wait(void)
 {
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkResult result;
+
     end_rendering();
     s_rt = NULL;
-    vkEndCommandBuffer(s_cb);
+    result = vkEndCommandBuffer(s_cb);
+    if (result != VK_SUCCESS) {
+        LOGE("semaphore/frame flush: vkEndCommandBuffer failed (%d)\n", (int)result);
+        s_state = -1;
+        return 0;
+    }
     si.commandBufferCount = 1;
     si.pCommandBuffers = &s_cb;
     nv2a_vk_queue_lock();
-    vkQueueSubmit(s_queue, 1, &si, s_f->fence);
+    result = vkQueueSubmit(s_queue, 1, &si, s_f->fence);
     nv2a_vk_queue_unlock();
-    vkWaitForFences(s_dev, 1, &s_f->fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(s_dev, 1, &s_f->fence);
+    if (result != VK_SUCCESS) {
+        LOGE("semaphore/frame flush: vkQueueSubmit failed (%d)\n", (int)result);
+        s_state = -1;
+        return 0; /* Never wait on a fence for a submission that failed. */
+    }
+    result = vkWaitForFences(s_dev, 1, &s_f->fence, VK_TRUE, UINT64_MAX);
+    if (result != VK_SUCCESS) {
+        LOGE("semaphore/frame flush: vkWaitForFences failed (%d)\n", (int)result);
+        s_state = -1;
+        return 0;
+    }
+    result = vkResetFences(s_dev, 1, &s_f->fence);
+    if (result != VK_SUCCESS) {
+        LOGE("semaphore/frame flush: vkResetFences failed (%d)\n", (int)result);
+        s_state = -1;
+        return 0;
+    }
     garbage_free(s_f);
     s_f->ring_off = 0;
-    s_flush_seq++;
-    vkResetCommandPool(s_dev, s_f->pool, 0);
+    result = vkResetCommandPool(s_dev, s_f->pool, 0);
+    if (result != VK_SUCCESS) {
+        LOGE("semaphore/frame flush: vkResetCommandPool failed (%d)\n", (int)result);
+        s_state = -1;
+        return 0;
+    }
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(s_cb, &bi);
+    result = vkBeginCommandBuffer(s_cb, &bi);
+    if (result != VK_SUCCESS) {
+        LOGE("semaphore/frame flush: vkBeginCommandBuffer failed (%d)\n", (int)result);
+        s_state = -1;
+        return 0;
+    }
     s_cb_gen++;
     s_dyn_valid = 0;
+    s_flush_seq++;
+    return 1;
+}
+
+/* Publish guest completion only after all prior recorded Vulkan work has
+ * completed. Re-record into the same frame slot for subsequent methods. */
+static int vk_semaphore_sync(void)
+{
+    if (s_state == 0)
+        return 1; /* Renderer has not recorded any work yet. */
+    if (s_state < 0 || !s_f || s_cb == VK_NULL_HANDLE)
+        return 0;
+    pend_flush();
+    if (s_state < 0)
+        return 0;
+    return flush_frame_wait();
 }
 
 /* ── Render state ─────────────────────────────────────────────────── */
@@ -4363,7 +4413,11 @@ static void dump_surface(VkSurf *s, const char *path)
     rg.imageExtent.height = s->ph;
     rg.imageExtent.depth = 1;
     vkCmdCopyImageToBuffer(s_cb, s->image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &rg);
-    flush_frame_wait();
+    if (!flush_frame_wait()) {
+        vkDestroyBuffer(s_dev, buf, NULL);
+        vkFreeMemory(s_dev, mem, NULL);
+        return;
+    }
     if (vkMapMemory(s_dev, mem, 0, bci.size, 0, &ptr) == VK_SUCCESS) {
         dump_bmp(path, (const uint8_t *)ptr, s->pw, s->ph);
         /* RECOMP_VK_DUMP_RAW=1: also <path>.raw, the stored BGRA bytes with
@@ -6377,6 +6431,7 @@ static const Nv2aBackend s_backend = {
     vk_flip,
     vk_draw_raw,
     NV2A_BACKEND_RAW_DIRECT | NV2A_BACKEND_RAW_CMP,
+    vk_semaphore_sync,
 };
 
 void nv2a_vk_install(void)

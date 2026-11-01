@@ -34,3 +34,13 @@ imported.
 Per-file license notices remain intact: the DSP CPU/interpreter sources are
 GPL-2.0-or-later and the DMA plus GP/EP adapter sources are LGPL-2.1-or-later.
 The source module's README records the upstream source files and license split.
+
+## Kelvin semaphore completion
+
+The standalone `src/kernel/nv2a_semaphore.c` implementation follows the RAMHT
+lookup, PRAMIN DMA descriptor and inclusive-limit semantics in BLACK's pinned
+original runtime (`a40397f9baeceb6970fb3b484d93fe9d49925d91`), specifically
+`src/nv2a/kelvin/kelvin.c`, `kelvin_pgraph.c` and `kelvin_render.c`. It adapts
+those hardware operations to this runtime's physical mappings and backend
+completion callback. Synthetic aperture tests exercise the production helper;
+they contain no retail command buffers or game data.
