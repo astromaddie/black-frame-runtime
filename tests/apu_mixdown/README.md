@@ -1,9 +1,9 @@
 # apu_mixdown
 
-`mcpx_apu_dsp_frame` used to read mixbins 0 and 1 and discard 2..31. On
-hardware the GP and EP mix the submixes down; here they are stubs, so thirty
-of thirty-two bins were computed correctly and thrown away every frame, with
-no counter anywhere to say so.
+`mcpx_apu_dsp_frame` retains a dry host downmix of all guest-routed bins, even
+though the GP/EP processor programs now execute. This test protects that host
+fallback: bins 2..31 must reach output with the default all-bin mixdown, and
+the explicit two-bin mode must continue to discard them.
 
 Titles route their 3D positional voices — their sound effects — to bins above
 1. Measured on Jet Set Radio Future over one 200 s gameplay run:

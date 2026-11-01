@@ -46,6 +46,28 @@ LGPL-2.1-or-later — extracted from xemu
   satisfies that.
 
 
+DSP56300 CPU/runtime — extracted from xemu v0.8.136
+----------------------------------------------------
+
+  Repository: https://github.com/xemu-project/xemu
+  Tag: v0.8.136
+  Commit: fc24584ce88f0915ad7f04775bb7712c2e3f49ee
+  Upstream directory: hw/xbox/mcpx/apu/dsp/
+  Local directory: src/apu/dsp/
+
+  GPL-2.0-or-later files:
+    dsp_cpu.c, dsp_cpu.h, dsp_cpu_regs.h, dsp_emu.c.inc, dsp_dis.c.inc,
+    dsp.c, dsp.h, dsp_state.h
+
+  LGPL-2.1-or-later files:
+    dsp_dma.c, dsp_dma.h, dsp_dma_regs.h, gp_ep.c, gp_ep.h
+
+  These files retain their original copyright and license headers. The
+  standalone adaptation and exact source mapping are documented in
+  src/apu/dsp/README.md. The full license texts are in
+  LICENSES/GPL-2.0.txt and LICENSES/LGPL-2.1.txt.
+
+
 Derived algorithms — credited, independently implemented
 --------------------------------------------------------
 

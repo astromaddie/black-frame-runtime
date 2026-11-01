@@ -68,6 +68,10 @@ struct McpxApuDebugVp
 struct McpxApuDebugDsp
 {
     int cycles;
+    uint32_t bootstrap_failures;
+    uint32_t dma_failures;
+    uint32_t last_error_pc;
+    uint32_t last_error_next_block;
 };
 
 struct McpxApuDebug

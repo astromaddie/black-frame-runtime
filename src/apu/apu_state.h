@@ -36,6 +36,11 @@
 #define DSP_MIXBUFFER_SIZE 1024
 #define DSP_PERIPH_SIZE 128
 
+typedef enum dsp_trace_disasm_e {
+    DSP_TRACE_MODE,
+    DSP_DISASM_MODE
+} dsp_trace_disasm_t;
+
 /* ============================================================
  * DSP Core State (from dsp_cpu.h)
  * ============================================================ */
@@ -99,15 +104,16 @@ typedef struct dsp_core_s {
     char disasm_parallelmove_name[64];
 
     uint32_t disasm_registers_save[64];
+    dsp_trace_disasm_t disasm_mode;
 } dsp_core_t;
 
 /* ============================================================
  * DSP DMA State (from dsp_dma.h)
  * ============================================================ */
 
-typedef void (*dsp_scratch_rw_func)(
+typedef bool (*dsp_scratch_rw_func)(
     void *opaque, uint8_t *ptr, uint32_t addr, size_t len, bool dir);
-typedef void (*dsp_fifo_rw_func)(
+typedef bool (*dsp_fifo_rw_func)(
     void *opaque, uint8_t *ptr, unsigned int index, size_t len, bool dir);
 
 typedef struct DSPDMAState {
@@ -123,7 +129,10 @@ typedef struct DSPDMAState {
     uint32_t next_block;
 
     bool error;
+    bool error_reported;
     bool eol;
+    uint8_t *scratch_buf;
+    size_t scratch_buf_size;
 } DSPDMAState;
 
 /* ============================================================
@@ -136,6 +145,7 @@ typedef struct DSPState {
     int save_cycles;
     uint32_t interrupts;
     bool is_gp;
+    bool bootstrapped;
 } DSPState;
 
 /* ============================================================
@@ -464,6 +474,7 @@ struct MCPXAPUState {
 
     bool exiting;
     bool set_irq;
+    uint32_t irq_vector;
 
     QemuThread apu_thread;
     QemuMutex lock;
@@ -538,8 +549,17 @@ void mcpx_apu_vp_finalize(MCPXAPUState *d);
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 void mcpx_apu_vp_reset(MCPXAPUState *d);
 
-/* DSP functions (stubbed) */
-void mcpx_apu_dsp_init(MCPXAPUState *d);
+/* DSP functions */
+bool mcpx_apu_dsp_init(MCPXAPUState *d);
+void mcpx_apu_dsp_output_init(void);
+void mcpx_apu_dsp_finalize(MCPXAPUState *d);
+void mcpx_apu_dsp_reset(MCPXAPUState *d);
+void mcpx_apu_dsp_execute_frame(MCPXAPUState *d,
+                                float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
+uint64_t mcpx_apu_dsp_mmio_read(MCPXAPUState *d, bool ep,
+                                 hwaddr addr, unsigned int size);
+void mcpx_apu_dsp_mmio_write(MCPXAPUState *d, bool ep,
+                              hwaddr addr, uint64_t val, unsigned int size);
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d);
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 

@@ -3,24 +3,24 @@
 Hardware emulation of the Xbox's MCPX APU (Audio Processing Unit), extracted from [xemu](https://github.com/xemu-project/xemu). The APU is a custom chip with three processors:
 
 - **VP (Voice Processor)** — 256 hardware voices, ADPCM/PCM decode, pitch shifting, envelopes, HRTF 3D audio
-- **GP (Global Processor)** — DSP for global effects (reverb, chorus). Currently **stubbed** — effects bypass.
-- **EP (Encode Processor)** — DSP for AC3/DTS encoding. Currently **stubbed** — passthrough.
+- **GP (Global Processor)** — DSP56300 program execution, scratch DMA, and mixbuffer processing.
+- **EP (Encode Processor)** — DSP56300 program execution and FIFO DMA. Host monitor output keeps its established dry mixdown fallback.
 
-Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
+Host output is 48kHz stereo 16-bit: XAudio2 on Windows and SDL2 on Linux/Switch, with the Windows `waveOut` fallback retained.
 
 ## Files
 
 | File | LOC | Purpose |
 |------|-----|---------|
-| `apu.h` | 70 | **Public API** — init, shutdown, MMIO, mixer voices |
-| `apu_state.h` | 525 | APU state struct (VP, GP, EP, DSP core, 256 voices) |
-| `apu_regs.h` | 366 | MCPX APU register definitions and field masks |
-| `apu_core.c` | 762 | MMIO handlers, frame thread, waveOut output, test tone |
-| `apu_vp.c` | 1,247 | Voice Processor — decode, resample, mix, envelopes, HRTF |
-| `apu_dsp.c` | 90 | GP/EP stubs (mixbin 0/1 passthrough) |
-| `apu_mmio_hook.c` | 253 | VEH x86-64 instruction decoder for 0xFE800000+ MMIO |
-| `apu_shim.h` | 431 | QEMU compatibility (threads, atomics, clocks → Win32) |
-| `apu_debug.h` | 104 | Debug logging macros |
+| `apu.h` | 86 | **Public API** — init, shutdown, MMIO, mixer voices |
+| `apu_state.h` | 570 | APU state struct (VP, GP, EP, DSP core, 256 voices) |
+| `apu_regs.h` | 367 | MCPX APU register definitions and field masks |
+| `apu_core.c` | 1,071 | MMIO handlers, frame thread, monitor output, test tone |
+| `apu_vp.c` | 1,674 | Voice Processor — decode, resample, mix, envelopes, HRTF |
+| `apu_dsp.c` | 232 | DSP frame execution and host mixdown fallback |
+| `apu_mmio_hook.c` | 281 | VEH x86-64 instruction decoder for 0xFE800000+ MMIO |
+| `apu_shim.h` | 446 | QEMU compatibility (threads, atomics, clocks → Win32) |
+| `apu_debug.h` | 108 | Debug logging macros |
 | `fpconv.h` | 70 | IEEE 754 float/int conversion utilities |
 
 ## Quick Start
@@ -31,6 +31,8 @@ Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
 // Initialize APU with pointer to Xbox RAM
 // (ram_ptr = native pointer to Xbox VA 0x00000000)
 MCPXAPUState *apu = mcpx_apu_init_standalone(ram_ptr);
+// Or choose the title's connected kernel ISR vector explicitly:
+// MCPXAPUState *apu = mcpx_apu_init_standalone_with_irq_vector(ram_ptr, 6);
 
 // Test: play a 440Hz sine tone
 mcpx_apu_play_test_tone(apu);
@@ -77,9 +79,9 @@ mcpx_apu_shutdown(apu);
          ▼           ▼           ▼
    ┌──────────┐ ┌─────────┐ ┌─────────┐
    │    VP    │ │   GP    │ │   EP    │
-   │256 voices│ │  (stub) │ │  (stub) │
+   │256 voices│ │ DSP56300│ │ DSP56300│
    │ ADPCM/  │ │  effects│ │  encode │
-   │  PCM    │ │  bypass │ │  bypass │
+   │  PCM    │ │  effects│ │  encode │
    └────┬─────┘ └────┬────┘ └────┬────┘
         │             │           │
         └──────┬──────┘───────────┘
@@ -104,7 +106,7 @@ For games that program the APU directly. The game writes to MMIO registers at 0x
 // VEH intercepts → mcpx_apu_mmio_write() → VP processes voice
 ```
 
-The VP runs in its own thread. With XAudio2 active it renders whenever fewer than 8 blocks are queued, so the sound card's clock paces it; it raises the APU interrupt (vector 5) through `xbox_set_irq_line`, and resolves DirectSound's physical addresses through the contiguous arena. See [APU Audio](../../docs/technical/apu-audio.md).
+The VP and DSPs run on the APU frame thread. The default initializer routes the APU interrupt to vector 5; a title with a different connected ISR vector can call `mcpx_apu_init_standalone_with_irq_vector(ram_ptr, vector)`. Physical DMA resolves guest pages through the existing bus mapping. See [APU Audio](../../docs/technical/apu-audio.md).
 
 ### 2. Software Mixer (Direct API)
 

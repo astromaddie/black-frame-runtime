@@ -62,17 +62,13 @@ void mcpx_debug_end_frame(void) {}
 
 /* ============================================================
  * IRQ handling: the APU's line goes to the kernel, which calls the
- * title's connected ISR (DirectSound's) on vector 5.
+ * title's connected ISR (DirectSound's) on the selected vector.
  * ============================================================ */
 
 /* Every host: the line used to be raised on Windows only, and elsewhere the
  * no-op stub in qemu_shim.h left DirectSound's ISR uncalled, so no voice
  * ever started and the output stayed silent. */
 extern void xbox_set_irq_line(uint32_t vector, int level);
-#undef pci_irq_assert
-#undef pci_irq_deassert
-#define pci_irq_assert(dev)   xbox_set_irq_line(5, 1)
-#define pci_irq_deassert(dev) xbox_set_irq_line(5, 0)
 
 static void update_irq(MCPXAPUState *d)
 {
@@ -83,12 +79,10 @@ static void update_irq(MCPXAPUState *d)
         ((d->regs[NV_PAPU_ISTS] & ~NV_PAPU_ISTS_GINTSTS) &
          d->regs[NV_PAPU_IEN])) {
         qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_GINTSTS);
-        /* In standalone mode we don't raise a PCI IRQ; the game's kernel
-         * stub will poll ISTS directly or we'll signal via a flag. */
-        pci_irq_assert(PCI_DEVICE(d));
+        xbox_set_irq_line(d->irq_vector, 1);
     } else {
         qatomic_and(&d->regs[NV_PAPU_ISTS], ~NV_PAPU_ISTS_GINTSTS);
-        pci_irq_deassert(PCI_DEVICE(d));
+        xbox_set_irq_line(d->irq_vector, 0);
     }
 }
 
@@ -643,15 +637,7 @@ static void mcpx_apu_reset_locked(MCPXAPUState *d)
 {
     memset(d->regs, 0, sizeof(d->regs));
     mcpx_apu_vp_reset(d);
-
-    if (d->gp.dsp) {
-        memset((void *)d->gp.dsp->core.pram_opcache, 0,
-               sizeof(d->gp.dsp->core.pram_opcache));
-    }
-    if (d->ep.dsp) {
-        memset((void *)d->ep.dsp->core.pram_opcache, 0,
-               sizeof(d->ep.dsp->core.pram_opcache));
-    }
+    mcpx_apu_dsp_reset(d);
     d->set_irq = false;
 }
 
@@ -661,6 +647,18 @@ static void mcpx_apu_reset_locked(MCPXAPUState *d)
 
 MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
 {
+    return mcpx_apu_init_standalone_with_irq_vector(ram_ptr, 5);
+}
+
+MCPXAPUState *mcpx_apu_init_standalone_with_irq_vector(
+    uint8_t *ram_ptr, uint32_t irq_vector)
+{
+    if (!ram_ptr || irq_vector >= 32) {
+        fprintf(stderr, "[APU] Invalid initialization arguments (RAM=%p IRQ=%u)\n",
+                (void *)ram_ptr, irq_vector);
+        return NULL;
+    }
+
     MCPXAPUState *d = (MCPXAPUState *)calloc(1, sizeof(MCPXAPUState));
     if (!d) {
         fprintf(stderr, "[APU] Failed to allocate MCPXAPUState\n");
@@ -670,6 +668,7 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
     g_apu_ram_ptr = ram_ptr;
     g_state = d;
     d->ram_ptr = ram_ptr;
+    d->irq_vector = irq_vector;
 
     d->set_irq = false;
     d->exiting = false;
@@ -684,8 +683,20 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
     /* Init VP (voice processor) */
     mcpx_apu_vp_init(d);
 
-    /* Init DSP (GP/EP - stubbed) */
-    mcpx_apu_dsp_init(d);
+    /* Init the real DSP56300 GP/EP cores before audio output. */
+    if (!mcpx_apu_dsp_init(d)) {
+        qemu_mutex_unlock(&d->lock);
+        mcpx_apu_vp_finalize(d);
+        mcpx_apu_dsp_finalize(d);
+        qemu_cond_destroy(&d->idle_cond);
+        qemu_cond_destroy(&d->cond);
+        qemu_mutex_destroy(&d->lock);
+        g_state = NULL;
+        g_apu_ram_ptr = NULL;
+        free(d);
+        return NULL;
+    }
+    mcpx_apu_dsp_output_init();
 
     /* Init software mixer for DirectSound bridge */
     mixer_init();
@@ -700,6 +711,20 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
     /* Start background frame thread */
     qemu_thread_create(&d->apu_thread, "mcpx.apu_thread",
                        mcpx_apu_frame_thread, d, QEMU_THREAD_JOINABLE);
+    if (!d->apu_thread.thread) {
+        fprintf(stderr, "[APU] Failed to start frame thread\n");
+        qemu_mutex_unlock(&d->lock);
+        mcpx_apu_monitor_finalize(d);
+        mcpx_apu_dsp_finalize(d);
+        mcpx_apu_vp_finalize(d);
+        qemu_cond_destroy(&d->idle_cond);
+        qemu_cond_destroy(&d->cond);
+        qemu_mutex_destroy(&d->lock);
+        g_state = NULL;
+        g_apu_ram_ptr = NULL;
+        free(d);
+        return NULL;
+    }
     mcpx_apu_wait_for_idle(d);
     qemu_mutex_unlock(&d->lock);
 
@@ -717,18 +742,25 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
 
     fprintf(stderr, "[APU] Shutting down MCPX APU...\n");
 
-    qemu_mutex_lock(&d->lock);
-    mcpx_apu_wait_for_idle(d);
+    /* DSPs run in bounded cycle slices until idle. Publish cancellation before
+     * waiting for the APU lock so an unfinished DSP run can leave its slice. */
     qatomic_set(&d->exiting, true);
+    qemu_mutex_lock(&d->lock);
+    d->pause_requested = true;
     qemu_cond_signal(&d->cond);
     qemu_mutex_unlock(&d->lock);
 
     qemu_thread_join(&d->apu_thread);
     mcpx_apu_vp_finalize(d);
     mcpx_apu_monitor_finalize(d);
+    mcpx_apu_dsp_finalize(d);
+    qemu_cond_destroy(&d->idle_cond);
+    qemu_cond_destroy(&d->cond);
+    qemu_mutex_destroy(&d->lock);
 
     free(d);
     g_state = NULL;
+    g_apu_ram_ptr = NULL;
     fprintf(stderr, "[APU] Shutdown complete\n");
 }
 
@@ -742,7 +774,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
 uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size);
 void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size);
 
-/* Dispatch a VP-region access (offset 0x20000-0x2FFFF from APU base) */
+/* Dispatch VP, GP and EP accesses from the APU's 512 KB MMIO window. */
 void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
                              unsigned int size, bool is_write)
 {
@@ -753,13 +785,20 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
             mcpx_apu_vp_write(d, vp_addr, val, size);
         }
         /* VP reads handled by caller if needed */
+    } else if (addr >= 0x30000 && addr < 0x50000) {
+        if (is_write) {
+            mcpx_apu_dsp_mmio_write(d, false, addr - 0x30000, val, size);
+        }
+    } else if (addr >= 0x50000 && addr < 0x70000) {
+        if (is_write) {
+            mcpx_apu_dsp_mmio_write(d, true, addr - 0x50000, val, size);
+        }
     } else if (addr < 0x20000) {
         /* Main APU registers */
         if (is_write) {
             mcpx_apu_write(d, addr, val, size);
         }
     }
-    /* GP (0x30000) and EP (0x50000) regions ignored for now */
 }
 
 /* ============================================================
@@ -772,6 +811,10 @@ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size)
     if (!d) return 0;
     if (addr >= 0x20000 && addr < 0x30000) {
         return mcpx_apu_vp_read(d, addr - 0x20000, size);
+    } else if (addr >= 0x30000 && addr < 0x50000) {
+        return mcpx_apu_dsp_mmio_read(d, false, addr - 0x30000, size);
+    } else if (addr >= 0x50000 && addr < 0x70000) {
+        return mcpx_apu_dsp_mmio_read(d, true, addr - 0x50000, size);
     } else if (addr < 0x20000) {
         return mcpx_apu_read(d, (hwaddr)addr, size);
     }

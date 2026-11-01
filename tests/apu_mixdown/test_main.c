@@ -19,9 +19,9 @@ int main(void)
     const char *expect_env = getenv("APU_MIXDOWN_EXPECT");
     const int expect_heard = expect_env ? atoi(expect_env) : 1;
 
-    /* Zeroed is deliberately enough: ram_ptr NULL makes dsp_ack_frame return
-     * before it touches guest memory, and monitor.point 0 is MON_AC97, which
-     * is not MON_VP, so the mixdown runs. */
+    /* A zeroed monitor state selects MON_AC97, not MON_VP, so the established
+     * host mixdown path runs. These cores are unbootstrapped because this test
+     * is only about the host output fallback. */
     MCPXAPUState *d = (MCPXAPUState *)calloc(1, sizeof(*d));
     static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
     int i, b, nonzero_left = 0, nonzero_right = 0;
@@ -37,7 +37,12 @@ int main(void)
     /* The downmix gains are set up by the DSP init, and the output limiter
      * delays by APU_LIMITER_LOOKAHEAD samples (two frames): run past the
      * delay and read every sub-frame slice the frames wrote. */
-    mcpx_apu_dsp_init(d);
+    if (!mcpx_apu_dsp_init(d)) {
+        fprintf(stderr, "FAIL: DSP core initialization failed\n");
+        free(d);
+        return 2;
+    }
+    mcpx_apu_dsp_output_init();
     for (int f = 0; f < 4; ++f) {
         d->ep_frame_div = f;
         mcpx_apu_dsp_frame(d, mixbins);
@@ -55,6 +60,7 @@ int main(void)
                     "buffer (left=%d right=%d). Every 3D voice a title plays "
                     "is being discarded.\n",
                     EFFECT_BIN_LO, EFFECT_BIN_HI, nonzero_left, nonzero_right);
+            mcpx_apu_dsp_finalize(d);
             free(d);
             return 1;
         }
@@ -67,6 +73,7 @@ int main(void)
                     "FAIL: RECOMP_APU_MIXDOWN_ALL=0 still mixed bins above 1 "
                     "(left=%d right=%d), so the on arm proves nothing.\n",
                     nonzero_left, nonzero_right);
+            mcpx_apu_dsp_finalize(d);
             free(d);
             return 1;
         }
@@ -74,6 +81,7 @@ int main(void)
              "which is the behaviour this change replaces.");
     }
 
+    mcpx_apu_dsp_finalize(d);
     free(d);
     return 0;
 }

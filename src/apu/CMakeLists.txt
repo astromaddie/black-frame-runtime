@@ -2,8 +2,7 @@
 # Extracted from xemu (https://github.com/xemu-project/xemu)
 #
 # Voice Processor (VP): ADPCM/PCM decode, sample mixing, envelopes, filters
-# Global Processor (GP): Stub - effects bypass
-# Encode Processor (EP): Stub - direct mixbin passthrough
+# Global Processor (GP) and Encode Processor (EP): DSP56300 interpreter
 
 add_library(xbox_apu STATIC
     apu_core.c
@@ -11,9 +10,14 @@ add_library(xbox_apu STATIC
     apu_dsp.c
     apu_mmio_hook.c
     apu_xaudio2.c
+    dsp/dsp.c
+    dsp/dsp_cpu.c
+    dsp/dsp_dma.c
+    dsp/gp_ep.c
 )
 
 target_include_directories(xbox_apu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(xbox_apu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/dsp)
 
 # qemu_shim.h lives in nv2a/ - shared QEMU type abstraction
 target_include_directories(xbox_apu PRIVATE

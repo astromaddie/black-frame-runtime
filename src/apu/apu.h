@@ -18,6 +18,11 @@ typedef struct MCPXAPUState MCPXAPUState;
  * Returns the APU state, or NULL on failure. */
 MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
 
+/* Initialize with a device-selected kernel interrupt vector (0..31). The
+ * default entry point above retains the runtime's historical vector 5. */
+MCPXAPUState *mcpx_apu_init_standalone_with_irq_vector(
+    uint8_t *ram_ptr, uint32_t irq_vector);
+
 /* Shut down and free the APU state. */
 void mcpx_apu_shutdown(MCPXAPUState *d);
 
