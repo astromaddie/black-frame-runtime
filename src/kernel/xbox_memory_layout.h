@@ -246,6 +246,9 @@ BOOL xbox_IsXboxAddress(uintptr_t address);
  */
 void *xbox_GetMemoryBase(void);
 
+/* Separate contiguous-memory backing, or NULL before it is mapped. */
+void *xbox_GetPhysicalMemoryBase(void);
+
 /**
  * Get the offset from Xbox VA to actual mapped address.
  * actual_address = xbox_va + offset

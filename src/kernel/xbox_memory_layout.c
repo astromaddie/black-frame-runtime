@@ -3418,6 +3418,12 @@ void *xbox_GetMemoryBase(void)
     return g_memory_base;
 }
 
+/* Match the supplied BLACK runtime's accessor for the separate DMA arena. */
+void *xbox_GetPhysicalMemoryBase(void)
+{
+    return g_contig_memory;
+}
+
 ptrdiff_t xbox_GetMemoryOffset(void)
 {
     return g_memory_offset;
