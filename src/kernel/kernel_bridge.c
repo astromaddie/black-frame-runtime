@@ -10484,6 +10484,17 @@ void xbox_kernel_set_thunk_address(uint32_t xbox_va, uint32_t count)
 static const unsigned short *g_ordinal_remap = NULL;
 static int g_ordinal_remap_count = 0;
 
+/* The export directory has 378 ordinal slots. Ordinals 367-373 are null;
+ * 374-378 are MmDbg exports. Do not collapse this to the older 366-entry
+ * bridge table: all real exports need synthetic thunks so the dispatcher can
+ * report them rather than leaving an unresolved 0x80000000 marker in guest
+ * memory. */
+static int kernel_ordinal_is_exported(ULONG ordinal)
+{
+    return (ordinal >= 1 && ordinal <= 366)
+        || (ordinal >= 374 && ordinal <= XBOX_KERNEL_THUNK_TABLE_SIZE);
+}
+
 void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
 {
     g_ordinal_remap = map;
@@ -10574,8 +10585,10 @@ void xbox_kernel_bridge_init(void)
      * Halo that hung main() in a file-enumeration loop before it reached any
      * initialisation.
      *
-     * Only entries still carrying the ordinal marker are touched, so scanning
-     * back over unrelated .rdata is harmless.
+     * The ordinal marker alone is not enough to identify an entry: executable
+     * code can contain any high-bit dword. Require an ordinal in the kernel's
+     * actual export domain before changing guest memory. Per-title remapping
+     * is applied first, just as it is for the header-declared import run.
      */
     {
         const int LOOKBEHIND = 16;   /* entries, i.e. 64 bytes */
@@ -10588,17 +10601,28 @@ void xbox_kernel_bridge_init(void)
         for (i = 1; i <= LOOKBEHIND; i++) {
             uint32_t va = g_thunk_table_base - i * 4;
             uint32_t current = BRIDGE_MEM32(va);
+            ULONG ordinal;
             int slot;
 
             if (!(current & 0x80000000)) {
                 continue;            /* NULL separator or ordinary data */
             }
+
+            ordinal = current & 0x7FFFFFFF;
+            if (g_ordinal_remap && ordinal < (ULONG)g_ordinal_remap_count
+                && g_ordinal_remap[ordinal]) {
+                ordinal = g_ordinal_remap[ordinal];
+            }
+            if (!kernel_ordinal_is_exported(ordinal)) {
+                continue;            /* marker-shaped code/data, not an export */
+            }
+
             slot = g_thunk_table_count + i;   /* park these above the main run */
             if (slot >= XBOX_KERNEL_THUNK_TABLE_SIZE) {
                 break;
             }
 
-            g_slot_ordinals[slot] = current & 0x7FFFFFFF;
+            g_slot_ordinals[slot] = ordinal;
             g_slot_bridges[slot] = bridge_for_ordinal(g_slot_ordinals[slot]);
             { int _n = stdcall_args_for_ordinal(g_slot_ordinals[slot]);
               g_slot_arg_unknown[slot] = (uint8_t)(_n < 0);

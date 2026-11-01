@@ -487,7 +487,8 @@ typedef VOID (*PIO_APC_ROUTINE)(
  *
  * Note the kernel exports by ordinal only -- its export directory carries no
  * name table -- which is why ordinal->name mappings are reverse-engineered
- * (see KERNEL_EXPORTS in tools/xbe_parser). We have no names for 374-378.
+ * (see KERNEL_EXPORTS in tools/xbe_parser). Ordinals 374-378 are the MmDbg
+ * exports.
  */
 #define XBOX_KERNEL_THUNK_TABLE_SIZE  378  /* export slots in xboxkrnl.exe */
 

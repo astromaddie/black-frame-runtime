@@ -58,6 +58,34 @@ int main(void)
     setvbuf(stdout, NULL, _IONBF, 0);
 
     const uint32_t THUNK_VA = 0x10000, STACK_VA = 0x20000;
+    struct lookbehind_case {
+        uint32_t distance;
+        uint32_t value;
+        const char *name;
+    };
+    const struct lookbehind_case valid_lookbehind[] = {
+        { 1, 0x80000034u, "ordinal 52" },
+        { 3, 0x80000033u, "ordinal 51" },
+        { 4, 0x80000005u, "ordinal 5" },
+        { 14, 0x8000016Eu, "ordinal 366" },
+        { 15, 0x80000176u, "ordinal 374" },
+        { 16, 0x8000017Au, "ordinal 378" },
+    };
+    const struct lookbehind_case invalid_lookbehind[] = {
+        { 5, 0x80000000u, "ordinal 0" },
+        { 6, 0x8000016Fu, "null ordinal 367" },
+        { 7, 0x80000175u, "null ordinal 373" },
+        { 8, 0x8000017Bu, "ordinal 379" },
+        /* These five marker-shaped dwords are from BLACK's XPP tail code.
+         * Their high bit is x86 instruction/data, not a kernel import. */
+        { 9, 0xD0E5E880u, "BLACK XPP code word 0xD0E5E880" },
+        { 10, 0xFFFFF490u, "BLACK XPP code word 0xFFFFF490" },
+        { 11, 0xE8CD8B57u, "BLACK XPP code word 0xE8CD8B57" },
+        { 12, 0xFFFFC331u, "BLACK XPP code word 0xFFFFC331" },
+        { 13, 0xE8530028u, "BLACK XPP code word 0xE8530028" },
+    };
+    unsigned short ordinal_remap[381] = { 0 };
+    size_t n;
 
     uint8_t *mem = VirtualAlloc(NULL, 16 * 1024 * 1024,
                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -70,8 +98,50 @@ int main(void)
 
     /* One import, in the form an XBE stores it: 0x80000000 | ordinal. */
     *(uint32_t *)(mem + THUNK_VA) = 0x80000000u | 173u;
+    /* Synthetic XPP tail: keep real look-behind exports, including the
+     * valid upper MmDbg ordinals, while leaving code-shaped dwords and
+     * the kernel's null ordinal range untouched. */
+    *(uint32_t *)(mem + THUNK_VA - 2 * 4) = 0; /* separator between runs */
+    for (n = 0; n < sizeof(valid_lookbehind) / sizeof(valid_lookbehind[0]); n++)
+        *(uint32_t *)(mem + THUNK_VA - valid_lookbehind[n].distance * 4)
+            = valid_lookbehind[n].value;
+    for (n = 0; n < sizeof(invalid_lookbehind) / sizeof(invalid_lookbehind[0]); n++)
+        *(uint32_t *)(mem + THUNK_VA - invalid_lookbehind[n].distance * 4)
+            = invalid_lookbehind[n].value;
+
     xbox_kernel_set_thunk_address(THUNK_VA, 1);
     xbox_kernel_bridge_init();
+
+    for (n = 0; n < sizeof(valid_lookbehind) / sizeof(valid_lookbehind[0]); n++) {
+        uint32_t va = THUNK_VA - valid_lookbehind[n].distance * 4;
+        uint32_t patched = *(uint32_t *)(mem + va);
+        char detail[160];
+        snprintf(detail, sizeof detail,
+                 "%s was not rewritten (value 0x%08X)",
+                 valid_lookbehind[n].name, patched);
+        check(patched != valid_lookbehind[n].value,
+              "valid look-behind ordinal is patched", detail);
+        snprintf(detail, sizeof detail,
+                 "%s did not receive a synthetic dispatcher (0x%08X)",
+                 valid_lookbehind[n].name, patched);
+        check(recomp_lookup_kernel(patched) != NULL,
+              "valid look-behind ordinal dispatches", detail);
+    }
+
+    check(*(uint32_t *)(mem + THUNK_VA - 2 * 4) == 0,
+          "look-behind NULL separator is preserved", NULL);
+    for (n = 0; n < sizeof(invalid_lookbehind) / sizeof(invalid_lookbehind[0]); n++) {
+        uint32_t va = THUNK_VA - invalid_lookbehind[n].distance * 4;
+        uint32_t unchanged = *(uint32_t *)(mem + va);
+        char detail[160];
+        snprintf(detail, sizeof detail,
+                 "%s changed to 0x%08X", invalid_lookbehind[n].name, unchanged);
+        check(unchanged == invalid_lookbehind[n].value,
+              "invalid look-behind word is not patched", detail);
+        check(recomp_lookup_kernel(unchanged) == NULL,
+              "invalid look-behind word is not a synthetic thunk",
+              invalid_lookbehind[n].name);
+    }
 
     /* bridge_init rewrites the entry in place to a synthetic VA. */
     recomp_func_t fn = recomp_lookup_kernel(*(uint32_t *)(mem + THUNK_VA));
@@ -100,6 +170,32 @@ int main(void)
                  g_esp, STACK_VA + 8);
         check(g_esp == STACK_VA + 8,
               "ordinal 173 pops its stdcall argument", detail);
+    }
+
+    /* Re-run the production scanner with a sparse per-title map. Unmapped
+     * values retain identity; these cases prove remapping happens before
+     * export-domain validation in the look-behind scan. */
+    *(uint32_t *)(mem + 0x12000) = 0x80000000u | 173u;
+    *(uint32_t *)(mem + 0x12000 - 4) = 0x80000000u | 379u;
+    *(uint32_t *)(mem + 0x12000 - 8) = 0x80000000u | 5u;
+    *(uint32_t *)(mem + 0x12000 - 12) = 0x80000000u | 380u;
+    ordinal_remap[379] = 52; /* out-of-domain raw ordinal -> valid export */
+    ordinal_remap[5] = 367;  /* valid raw ordinal -> null export slot */
+    xbox_kernel_set_thunk_address(0x12000, 1);
+    xbox_kernel_set_ordinal_remap(ordinal_remap,
+                                  (int)(sizeof ordinal_remap / sizeof ordinal_remap[0]));
+    xbox_kernel_bridge_init();
+
+    {
+        uint32_t remapped_valid = *(uint32_t *)(mem + 0x12000 - 4);
+        check(remapped_valid != (0x80000000u | 379u),
+              "remapped out-of-domain ordinal is patched", NULL);
+        check(recomp_lookup_kernel(remapped_valid) != NULL,
+              "remapped out-of-domain ordinal dispatches", NULL);
+        check(*(uint32_t *)(mem + 0x12000 - 8) == (0x80000000u | 5u),
+              "remapped valid ordinal to null remains untouched", NULL);
+        check(*(uint32_t *)(mem + 0x12000 - 12) == (0x80000000u | 380u),
+              "unmapped ordinal above export range remains untouched", NULL);
     }
 
     VirtualFree(mem, 0, MEM_RELEASE);
