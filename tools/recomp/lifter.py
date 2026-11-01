@@ -503,6 +503,9 @@ def _has_xmm_operand(ops):
 
 
 SSE_COMPARES = ("comiss", "comisd", "ucomiss", "ucomisd")
+_X87_EFLAGS_COMPARE = frozenset({
+    "fcompi", "fcomip", "fucomi", "fucompi", "fucomip", "fcomi",
+})
 
 
 def _lahf_value(flag_setter, flag_ops):
@@ -606,8 +609,14 @@ def _make_condition(jcc, flag_setter, flag_ops):
     slhs = "_fas" if lhs == "_fa" else f"(int32_t){lhs}"
 
     # ── FPU compare-to-EFLAGS and sahf: no standard operands ──
-    if flag_setter in ("fcompi", "fcomip", "fucomi", "fucompi",
-                        "fucomip", "fcomi", "sahf"):
+    if flag_setter in _X87_EFLAGS_COMPARE or flag_setter == "sahf":
+        if flag_setter in _X87_EFLAGS_COMPARE and jcc == "js":
+            # FCOMI/FUCOMI define ZF/PF/CF and clear SF/OF/AF. LAHF needs
+            # SF as well as those compare bits; leaving it unknown makes the
+            # whole LAHF lift fall back to a comment and preserves stale AH.
+            # Keep this rule scoped to x87 compares: SAHF gets its flags from
+            # AH and must not inherit the x87 compare's cleared-SF behavior.
+            return "0", desc
         # g_fp_cmp is -1 less, 0 equal, 1 greater, 2 unordered. An
         # unordered compare sets ZF, PF and CF all three, so it reads as
         # below AND equal AND parity. Comparing g_fp_cmp against 0 made 2 look
