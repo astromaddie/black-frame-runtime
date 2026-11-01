@@ -3599,6 +3599,13 @@ class Lifter:
         # FPU is complex. We translate common patterns to double operations.
         # Full accuracy would require an x87 stack emulator.
 
+        # FINCSTP/FDECSTP rotate the logical top index in the circular stack
+        # model. They do not move or modify the physical register values.
+        if m == "fincstp":
+            return ["g_fp_top = (g_fp_top + 1u) & 7u; /* fincstp */"]
+        if m == "fdecstp":
+            return ["g_fp_top = (g_fp_top + 7u) & 7u; /* fdecstp */"]
+
         if m == "fld":
             if len(ops) >= 1:
                 if ops[0].type == "mem":
