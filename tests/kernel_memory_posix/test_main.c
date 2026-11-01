@@ -193,7 +193,12 @@ int main(void)
             { 0x80001000u, 0x00001000u, "inside the contiguous window" },
             { 0x83FFFFFFu, 0x03FFFFFFu, "last byte of the window" },
             { 0x84000000u, 0x84000000u, "just past the window is unchanged" },
-            { 0x00040000u, 0x00040000u, "an ordinary guest VA is unchanged" },
+            /* Low RAM shares its numbers with the arena's physical range, so
+             * the answer carries XBOX_PHYS_LOWVA_TAG for the device bus to
+             * read the VA, not the arena (see xbox_MmGetPhysicalAddress). */
+            { 0x00040000u, 0x00040000u | XBOX_PHYS_LOWVA_TAG,
+              "an ordinary guest VA is tagged as low RAM" },
+            { 0x00000000u, 0x00000000u, "NULL is unchanged" },
         };
         for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
             ULONG_PTR got =

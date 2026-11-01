@@ -34,9 +34,16 @@ int main(void)
         for (i = 0; i < NUM_SAMPLES_PER_FRAME; ++i)
             mixbins[b][i] = 0.5f;
 
-    mcpx_apu_dsp_frame(d, mixbins);
+    /* The downmix gains are set up by the DSP init, and the output limiter
+     * delays by APU_LIMITER_LOOKAHEAD samples (two frames): run past the
+     * delay and read every sub-frame slice the frames wrote. */
+    mcpx_apu_dsp_init(d);
+    for (int f = 0; f < 4; ++f) {
+        d->ep_frame_div = f;
+        mcpx_apu_dsp_frame(d, mixbins);
+    }
 
-    for (i = 0; i < NUM_SAMPLES_PER_FRAME; ++i) {
+    for (i = 0; i < 4 * NUM_SAMPLES_PER_FRAME; ++i) {
         if (d->monitor.frame_buf[i][0]) nonzero_left = 1;
         if (d->monitor.frame_buf[i][1]) nonzero_right = 1;
     }

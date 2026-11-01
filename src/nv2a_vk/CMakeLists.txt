@@ -13,7 +13,9 @@ add_library(xbox_nv2a_vk STATIC
 target_include_directories(xbox_nv2a_vk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 find_package(glslang CONFIG REQUIRED)
-target_link_libraries(xbox_nv2a_vk PUBLIC glslang::glslang glslang::glslang-default-resource-limits)
+# glslang::SPIRV holds the C interface's SPIR-V half (glslang_program_SPIRV_*).
+target_link_libraries(xbox_nv2a_vk PUBLIC glslang::glslang glslang::SPIRV
+    glslang::glslang-default-resource-limits)
 
 if(NINTENDO_SWITCH)
     set(NVK_SDK "" CACHE PATH "mesa-switch install prefix (holds lib/libvulkan.a, include/vulkan)")

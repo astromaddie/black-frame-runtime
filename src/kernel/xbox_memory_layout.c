@@ -159,6 +159,8 @@ static size_t xbox_TiledApertureSize(void)
 }
 
 static HANDLE g_nv2a_ack_thread = NULL;
+static HANDLE g_nv2a_flag_thread = NULL;
+static HANDLE g_tick_count_thread = NULL;
 static volatile LONG g_nv2a_ack_stop = 0;
 
 /*
@@ -1505,10 +1507,13 @@ static void xbox_Nv2aAckStart(void)
     g_nv2a_ack_stop = 0;
     g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
                                      g_nv2a_memory, 0, NULL);
-    /* ponytail: not joined at shutdown; it only reads and writes guest RAM
-     * and stops with g_nv2a_ack_stop like the thread above. */
-    CloseHandle(CreateThread(NULL, 0, nv2a_flag_thread, g_nv2a_memory, 0, NULL));
-    CloseHandle(CreateThread(NULL, 0, tick_count_thread, NULL, 0, NULL));
+    /* Kept, and joined at shutdown: both touch memory shutdown unmaps (the
+     * NV2A registers, guest RAM), and a thread that outlived it faulted in
+     * nv2a_ack_flags, or never saw g_nv2a_ack_stop (reset by the next init)
+     * and polled the old registers for good. */
+    g_nv2a_flag_thread = CreateThread(NULL, 0, nv2a_flag_thread,
+                                      g_nv2a_memory, 0, NULL);
+    g_tick_count_thread = CreateThread(NULL, 0, tick_count_thread, NULL, 0, NULL);
     if (g_nv2a_ack_thread) {
         fprintf(stderr, "  NV2A busy-bit ack: %zu register(s) acknowledged\n",
                 sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]));
@@ -3281,15 +3286,30 @@ void xbox_ProtectMirrorsForDebug(void)
 
 void xbox_MemoryLayoutShutdown(void)
 {
+    if (g_nv2a_ack_thread || g_nv2a_flag_thread || g_tick_count_thread) {
+        HANDLE *threads[] = { &g_nv2a_ack_thread, &g_nv2a_flag_thread,
+                              &g_tick_count_thread };
+        InterlockedExchange(&g_nv2a_ack_stop, 1);
+        for (size_t i = 0; i < sizeof threads / sizeof threads[0]; i++) {
+            if (!*threads[i])
+                continue;
+            DWORD result = WaitForSingleObject(*threads[i], 1000);
+            if (result != WAIT_OBJECT_0) {
+                /* A timed-out worker may still access these mappings. Keep
+                 * its handle and all memory alive for a later retry or
+                 * process exit rather than unmapping behind it. */
+                fprintf(stderr, "xbox_MemoryLayoutShutdown: worker %zu did not stop"
+                                " (wait 0x%08lX); mappings retained\n",
+                        i, (unsigned long)result);
+                return;
+            }
+            CloseHandle(*threads[i]);
+            *threads[i] = NULL;
+        }
+    }
     if (g_kernel_memory) {
         VirtualFree(g_kernel_memory, 0, MEM_RELEASE);
         g_kernel_memory = NULL;
-    }
-    if (g_nv2a_ack_thread) {
-        InterlockedExchange(&g_nv2a_ack_stop, 1);
-        WaitForSingleObject(g_nv2a_ack_thread, 1000);
-        CloseHandle(g_nv2a_ack_thread);
-        g_nv2a_ack_thread = NULL;
     }
     if (g_nv2a_memory) {
         VirtualFree(g_nv2a_memory, 0, MEM_RELEASE);

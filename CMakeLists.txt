@@ -16,6 +16,13 @@ project(xboxrecomp VERSION 0.9.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+# The code is x86 semantics ported to hosts whose defaults differ: AArch64
+# Linux has unsigned plain char, and compilers fuse a*b+c into fma there,
+# which changes x87/SSE rounding. Keep the guest's behaviour.
+if(NOT MSVC)
+    add_compile_options(-fsigned-char -ffp-contract=off)
+endif()
+
 # Common definitions for all targets
 add_compile_definitions(
     WIN32_LEAN_AND_MEAN
@@ -86,9 +93,13 @@ endif()
 
 # ── Umbrella target ───────────────────────────────────────────
 
-# Convenience target that links all runtime libraries
-add_library(xboxrecomp INTERFACE)
-target_link_libraries(xboxrecomp INTERFACE
+# Convenience target that links all runtime libraries.
+#
+# The archives call into each other in both directions (the renderers into the
+# kernel's pushbuffer executor, the kernel into xbox_video's framebuffer
+# window), so no single order resolves them. Where the linker can rescan, the
+# whole set is one group.
+set(_xboxrecomp_libs
     xbox_kernel
     xbox_d3d8
     xbox_dsound
@@ -100,9 +111,15 @@ target_link_libraries(xboxrecomp INTERFACE
 )
 if(NOT WIN32)
     if(XBOXRECOMP_VULKAN)
-        target_link_libraries(xboxrecomp INTERFACE xbox_nv2a_vk)
+        list(APPEND _xboxrecomp_libs xbox_nv2a_vk)
     else()
-        target_link_libraries(xboxrecomp INTERFACE xbox_nv2a_gl)
+        list(APPEND _xboxrecomp_libs xbox_nv2a_gl)
     endif()
 endif()
-
+add_library(xboxrecomp INTERFACE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+    list(JOIN _xboxrecomp_libs "," _xboxrecomp_group)
+    target_link_libraries(xboxrecomp INTERFACE "$<LINK_GROUP:RESCAN,${_xboxrecomp_group}>")
+else()
+    target_link_libraries(xboxrecomp INTERFACE ${_xboxrecomp_libs})
+endif()
