@@ -135,10 +135,13 @@ typedef struct {
     float gaze[2][2], scale;
     int gaze_mode;
     Nv2aHandSample hand;
+    Nv2aHandRay ray;
+    int ray_valid;
 } HandEpoch;
 static NvkEpochQueue s_hand_epochs;
 static HandEpoch s_hand_epoch[NVK_EPOCH_SLOTS], s_render_epoch;
 static _Thread_local int s_hand_producer = -1;
+static _Thread_local int s_hand_ray_producer = -1, s_hand_ray_published;
 static int s_render_epoch_valid;
 
 static uint64_t now_ns(void)
@@ -1524,29 +1527,67 @@ static void perf_frame(XrTime predicted, uint64_t wait_ns)
 
 /* Locate both poses at exactly the eye prediction. Inactive, inferred-only,
  * fake or unfocused tracking never becomes a valid title hand sample. */
-static int locate_hand(XrTime time, XrPosef pose[2])
+static void hand_location_trace(const char *reason, const XrBool32 active[2],
+        const XrSpaceLocationFlags flags[2], const XrResult result[2])
+{
+    static int enabled=-1;
+    static uint64_t last;
+    if (enabled<0) { const char *v=getenv("RECOMP_BLACK_AIM_TRACE");enabled=v && !strcmp(v,"1"); }
+    if (!enabled) return;
+    uint64_t now=now_ns();
+    if (last && now-last<UINT64_C(2000000000)) return;
+    last=now;
+    XrInteractionProfileState profile={XR_TYPE_INTERACTION_PROFILE_STATE};
+    char name[XR_MAX_PATH_LENGTH]="unknown";
+    uint32_t length=0;
+    if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(s_xr.session,s_xr.hand[s_xr.dominant_hand],&profile)) && profile.interactionProfile)
+        xrPathToString(s_xr.instance,profile.interactionProfile,sizeof name,&length,name);
+    fprintf(stderr,"[vr-hand-location] reason=%s focused=%d synced=%d hand=%s profile=%s aim-active=%u grip-active=%u aim-flags=0x%llx grip-flags=0x%llx aim-result=%d grip-result=%d\n",
+        reason,s_xr.focused,s_xr.actions_synced,s_xr.dominant_hand ? "right":"left",name,
+        active[0],active[1],(unsigned long long)flags[0],(unsigned long long)flags[1],result[0],result[1]);
+}
+
+/* Aim owns the gun/ray. Grip is optional data and must never veto a fully
+ * tracked aim pose. Keep strict aim tracking until actual flag evidence says
+ * an inferred-pose policy is needed. */
+static int locate_hand(XrTime time, XrPosef pose[2], int *grip_valid)
 {
     const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT |
         XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT |
         XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
-    int p, h = s_xr.dominant_hand;
-    if (!s_xr.actions_synced || !s_xr.focused || s_xr.fake_views) return 0;
+    int p, h = s_xr.dominant_hand, valid[2]={0,0};
+    XrBool32 active[2]={0,0};
+    XrSpaceLocationFlags flags[2]={0,0};
+    XrResult result[2]={XR_SUCCESS,XR_SUCCESS};
+    *grip_valid=0;
+    if (!s_xr.actions_synced || !s_xr.focused || s_xr.fake_views) {
+        hand_location_trace("not-focused-or-synced",active,flags,result);return 0;
+    }
     for (p = 0; p < 2; ++p) {
         XrActionStateGetInfo get = { XR_TYPE_ACTION_STATE_GET_INFO };
         XrActionStatePose state = { XR_TYPE_ACTION_STATE_POSE };
         XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
-        if (!s_xr.hand_space[h][p]) return 0;
+        if (!s_xr.hand_space[h][p]) continue;
         get.action = p ? s_xr.hand_grip : s_xr.hand_aim;
         get.subactionPath = s_xr.hand[h];
-        if (XR_FAILED(xrGetActionStatePose(s_xr.session, &get, &state)) || !state.isActive ||
-            XR_FAILED(xrLocateSpace(s_xr.hand_space[h][p], s_xr.local, time, &loc)) ||
-            (loc.locationFlags & need) != need) return 0;
-        pose[p] = loc.pose;
+        result[p]=xrGetActionStatePose(s_xr.session, &get, &state);
+        active[p]=state.isActive;
+        if (XR_FAILED(result[p]) || !state.isActive) continue;
+        result[p]=xrLocateSpace(s_xr.hand_space[h][p], s_xr.local, time, &loc);
+        flags[p]=loc.locationFlags;
+        if (XR_SUCCEEDED(result[p]) && (loc.locationFlags & need)==need) {
+            pose[p]=loc.pose;valid[p]=1;
+        }
     }
+    hand_location_trace(valid[0] ? (valid[1] ? "tracked":"tracked-aim-grip-fallback") :
+        (!active[0] ? "aim-inactive":"aim-location-rejected"),active,flags,result);
+    if (!valid[0]) return 0;
+    *grip_valid=valid[1];
+    if (!valid[1]) pose[1]=pose[0];
     return 1;
 }
 
-static void publish_hand(const XrPosef pose[2], XrTime time, int valid)
+static void publish_hand(const XrPosef pose[2], XrTime time, int valid, int grip_valid)
 {
     Nv2aHandSample *sample = &s_xr.latest_hand;
     int p;
@@ -1564,6 +1605,7 @@ static void publish_hand(const XrPosef pose[2], XrTime time, int valid)
         if (!nvk_hand_relative(position,rotation,ap,aq,pp,pq)) return;
     }
     sample->hand = s_xr.dominant_hand;
+    sample->grip_valid = grip_valid;
     sample->units_per_metre = s_xr.world_scale;
     sample->sequence = ++s_xr.hand_sequence;
     sample->predicted_time = (uint64_t)time;
@@ -1618,12 +1660,19 @@ int nvkxr_hand_epoch_begin(Nv2aHandSample *sample)
         --s_hand_epochs.refs[s_hand_producer];
         s_hand_producer = -1;
     }
+    if (s_hand_ray_producer >= 0) {
+        --s_hand_epochs.refs[s_hand_ray_producer];
+        s_hand_ray_producer = -1;
+    }
+    s_hand_ray_published = 0;
     Nv2aHandSample pose;
     int synthetic = sample ? hand_test_pose(&pose) : 0;
     if (sample && (s_xr.latest_hand_valid || synthetic) && s_xr.latest_valid && s_xr.anchor_set &&
         !s_xr.fake_views && nvkxr_gaze_snapshot_fresh(now_ns(), s_xr.latest_views_ns)) {
         int k = nvk_epoch_begin(&s_hand_epochs, -1);
-        if (k >= 0) {
+        int ray_slot = k >= 0 ? nvk_epoch_begin(&s_hand_epochs, -1) : -1;
+        if (k >= 0 && ray_slot < 0) --s_hand_epochs.refs[k];
+        if (ray_slot >= 0) {
             HandEpoch *e = &s_hand_epoch[k];
             memcpy(e->view, s_xr.latest, sizeof e->view);
             e->anchor = s_xr.anchor;
@@ -1631,8 +1680,12 @@ int nvkxr_hand_epoch_begin(Nv2aHandSample *sample)
             e->gaze_mode = s_xr.latest_gaze_mode;
             e->scale = s_xr.world_scale;
             e->hand = synthetic ? pose : s_xr.latest_hand;
+            e->ray_valid = 0;
+            memset(&e->ray,0,sizeof e->ray);
+            s_hand_epoch[ray_slot] = *e;
             *sample = e->hand;
             s_hand_producer = k;
+            s_hand_ray_producer = ray_slot;
             valid = 1;
         }
     }
@@ -1642,10 +1695,65 @@ int nvkxr_hand_epoch_begin(Nv2aHandSample *sample)
 
 void nvkxr_hand_epoch_tag(uint32_t address)
 {
+    nvkxr_hand_epoch_tag_ray(address,NULL);
+}
+
+int nvkxr_hand_epoch_prepare_ray(const Nv2aHandRay *ray)
+{
+    if (!ray) return 0;
+    float norm=0.f;
+    for (int i=0;i<3;++i) {
+        if (!isfinite(ray->origin[i]) || !isfinite(ray->direction[i])) return 0;
+        norm+=ray->direction[i]*ray->direction[i];
+    }
+    if (!isfinite(norm) || norm<.99f || norm>1.01f) return 0;
     pthread_mutex_lock(&s_xr.view_lock);
-    if (s_hand_producer >= 0 && !nvk_epoch_tag(&s_hand_epochs, s_hand_producer, address))
+    int ready=s_hand_ray_producer>=0;
+    if (ready && s_hand_ray_published &&
+        memcmp(&s_hand_epoch[s_hand_ray_producer].ray,ray,sizeof *ray)) {
+        /* A prior flip already owns this payload. Reserve a new snapshot
+         * before the title changes any subsequent shot/upload. */
+        int k=nvk_epoch_begin(&s_hand_epochs,-1);
+        if (k<0) ready=0;
+        else {
+            --s_hand_epochs.refs[s_hand_ray_producer];
+            s_hand_ray_producer=k;
+            s_hand_epoch[k]=s_hand_epoch[s_hand_producer];
+            s_hand_ray_published=0;
+        }
+    }
+    if (ready && !s_hand_ray_published) {
+        s_hand_epoch[s_hand_ray_producer].ray=*ray;
+        s_hand_epoch[s_hand_ray_producer].ray_valid=1;
+    }
+    pthread_mutex_unlock(&s_xr.view_lock);
+    return ready;
+}
+
+void nvkxr_hand_epoch_tag_ray(uint32_t address, const Nv2aHandRay *ray)
+{
+    pthread_mutex_lock(&s_xr.view_lock);
+    int slot = s_hand_producer;
+    if (ray && s_hand_ray_producer >= 0) {
+        HandEpoch *e=&s_hand_epoch[s_hand_ray_producer];
+        if (e->ray_valid && !memcmp(&e->ray,ray,sizeof *ray)) {
+            s_hand_ray_published=1;slot=s_hand_ray_producer;
+        } else fprintf(stderr,"[vr-hand] unprepared ray tag rejected (title contract)\n");
+    }
+    if (slot < 0) {
+        /* Producer overwrote this packet while tracking was unavailable.
+         * Remove any unconsumed association, including physical aliases. */
+        (void)nvk_epoch_take(&s_hand_epochs,address);
+    } else if (!nvk_epoch_tag(&s_hand_epochs, slot, address))
         fprintf(stderr, "[vr-hand] invalid flip address %08x (pose tag rejected)\n", address);
     pthread_mutex_unlock(&s_xr.view_lock);
+}
+
+int nvkxr_hand_render_ray(Nv2aHandRay *ray)
+{
+    if (!ray || !s_render_epoch_valid || !s_render_epoch.ray_valid) return 0;
+    *ray=s_render_epoch.ray;
+    return 1;
 }
 
 void nvkxr_hand_epoch_take(uint32_t address)
@@ -1723,7 +1831,8 @@ static void frame(void)
         float gaze[2][2] = { { 0 } };
         int gaze_mode = gaze_update(fs.predictedDisplayTime, views, gaze);
         XrPosef hand_pose[2];
-        int hand_valid = locate_hand(fs.predictedDisplayTime, hand_pose);
+        int grip_valid=0;
+        int hand_valid = locate_hand(fs.predictedDisplayTime, hand_pose, &grip_valid);
         located = 1;
         pthread_mutex_lock(&s_xr.view_lock);
         if (!s_xr.anchor_set) {
@@ -1748,7 +1857,7 @@ static void frame(void)
         memcpy(s_xr.latest_gaze, gaze, sizeof gaze);
         s_xr.latest_gaze_mode = gaze_mode;
         s_xr.latest_views_ns = now_ns();
-        publish_hand(hand_pose, fs.predictedDisplayTime, hand_valid);
+        publish_hand(hand_pose, fs.predictedDisplayTime, hand_valid, grip_valid);
         pthread_mutex_unlock(&s_xr.view_lock);
     } else {
         pthread_mutex_lock(&s_xr.view_lock);

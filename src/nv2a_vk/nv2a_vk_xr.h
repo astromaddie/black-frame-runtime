@@ -76,6 +76,9 @@ int nvkxr_wanted(void);
 int nvkxr_hand_sample(Nv2aHandSample *sample);
 int nvkxr_hand_epoch_begin(Nv2aHandSample *sample);
 void nvkxr_hand_epoch_tag(uint32_t parameter_address);
+void nvkxr_hand_epoch_tag_ray(uint32_t parameter_address, const Nv2aHandRay *ray);
+int nvkxr_hand_epoch_prepare_ray(const Nv2aHandRay *ray);
+int nvkxr_hand_render_ray(Nv2aHandRay *ray);
 void nvkxr_hand_epoch_take(uint32_t parameter_address);
 /* Before the Vulkan instance: the OpenXR instance and system. 0: no
  * headset, run as without. */

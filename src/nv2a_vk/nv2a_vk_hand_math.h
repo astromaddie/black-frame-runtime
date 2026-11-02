@@ -44,4 +44,32 @@ static inline int nvk_hand_synthetic(Nv2aHandSample *sample, const float p[6])
     sample->synthetic=1;
     return 1;
 }
+
+/* Nominal 20 metre direction marker, not a collision prediction. Project
+ * with the exact epoch eye pose/FOV; never clamp a behind/offscreen ray. */
+static inline int nvk_hand_project(float ndc[2], const Nv2aHandRay *ray,
+        const float eye_pos[3], const float eye_q[4], const float tan_fov[4])
+{
+    float point[3], local[3], q[4], norm=0.f;
+    for (int i=0;i<3;++i) norm+=ray->direction[i]*ray->direction[i];
+    if (!isfinite(norm) || norm<.99f || norm>1.01f) return 0;
+    for (int i=0;i<3;++i) point[i]=ray->origin[i]+20.f*ray->direction[i];
+    if (!nvk_hand_relative(local,q,eye_pos,eye_q,point,eye_q) || local[2]>=-.01f) return 0;
+    const float l=tan_fov[0],r=tan_fov[1],u=tan_fov[2],d=tan_fov[3];
+    if (!(r>l) || !(u>d)) return 0;
+    ndc[0]=(2.f*local[0]/-local[2]-(r+l))/(r-l);
+    ndc[1]=-(2.f*local[1]/-local[2]-(u+d))/(u-d);
+    return isfinite(ndc[0]) && isfinite(ndc[1]) && fabsf(ndc[0])<1.f && fabsf(ndc[1])<1.f;
+}
+
+/* Actual BLACK inventory: eight vertices, bounds +/- .013 x .022. The
+ * surrounding eight-vertex tutorial draw spans most of the screen. */
+static inline int nvk_hand_center_dot(const float box[4], unsigned vertices)
+{
+    if (vertices!=8) return 0;
+    for (int i=0;i<4;++i) if (!isfinite(box[i])) return 0;
+    return box[0]<0.f && box[1]<0.f && box[2]>0.f && box[3]>0.f &&
+        box[0]>-.04f && box[1]>-.04f && box[2]<.04f && box[3]<.04f &&
+        fabsf(box[0]+box[2])<.01f && fabsf(box[1]+box[3])<.01f;
+}
 #endif

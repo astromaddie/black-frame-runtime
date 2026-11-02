@@ -54,6 +54,7 @@
  */
 #include "nv2a_vk.h"
 #include "nv2a_vk_hand.h"
+#include "nv2a_vk_hand_math.h"
 #include "../nv2a_gl/gl_psh.h"
 #include "../nv2a_gl/gl_vsh.h"
 #include "../kernel/nv2a_backend.h"
@@ -83,6 +84,7 @@ static int nvkxr_back_slot(void) { return -1; }
 static int nvkxr_eyes(int k, nvkxr_eye e[2], float *s) { (void)k; (void)e; (void)s; return 0; }
 static void nvkxr_eye_size(uint32_t *w, uint32_t *h) { *w = *h = 1024; }
 static int nvkxr_hud_panel(void) { return 0; }
+static int nvkxr_hand_render_ray(Nv2aHandRay *ray) { (void)ray;return 0; }
 static void nvkxr_publish(int k, int st, VkImage f, uint32_t fw, uint32_t fh, const VkImage *e,
                           uint32_t ew, uint32_t eh, VkImage hud, uint32_t hw, uint32_t hh)
 { (void)k; (void)st; (void)f; (void)fw; (void)fh; (void)e; (void)ew; (void)eh; (void)hud; (void)hw; (void)hh; }
@@ -114,6 +116,22 @@ void nv2a_vk_hand_epoch_tag(uint32_t address)
     nvkxr_hand_epoch_tag(address);
 #else
     (void)address;
+#endif
+}
+void nv2a_vk_hand_epoch_tag_ray(uint32_t address, const Nv2aHandRay *ray)
+{
+#if defined(NV2A_VK_XR)
+    nvkxr_hand_epoch_tag_ray(address,ray);
+#else
+    (void)address;(void)ray;
+#endif
+}
+int nv2a_vk_hand_epoch_prepare_ray(const Nv2aHandRay *ray)
+{
+#if defined(NV2A_VK_XR)
+    return nvkxr_hand_epoch_prepare_ray(ray);
+#else
+    (void)ray;return 0;
 #endif
 }
 
@@ -3463,7 +3481,7 @@ static void attr_to_float4(const Nv2aRawBatch *b, uint32_t a, uint32_t v, float 
 typedef struct {
     uint8_t  kind;                      /* ST_EV_* */
     uint8_t  xform, world, self;        /* world: 1 own projection, 2 borrowed; self: stages */
-    uint8_t  hud;                       /* 2D after the composite: the HUD (st_hud_mark) */
+    uint8_t  hud, aim_dot;              /* tiny head-fixed dot replaced by hand marker */
     float    box[4];                    /* a 2D draw's NDC box (x0 y0 x1 y1), when known */
     VkSurf  *s; uint32_t s_ident, s_va;
     VkDepthBuf *d; uint32_t d_ident, d_va;
@@ -5663,6 +5681,7 @@ static int st_draw_event(const StEv *e, VkSurf *P, StImg *col, StImg *dep,
                          const StEye *eye, StStats *st, uint32_t ns, uint32_t layer,
                          VkPipeline mv_pipe, int *foveated)
 {
+    if (e->aim_dot) return 1;
     uint32_t k;
     VkDescriptorImageInfo img[4];
     VkWriteDescriptorSet wr[7];
@@ -6186,8 +6205,14 @@ static uint32_t s_hud_n, s_hud_fades, s_hud_comp;
 static void st_hud_mark(VkSurf *P)
 {
     uint32_t i, k, comp = UINT32_MAX;
+    int hand_active=0;
+#ifdef NV2A_VK_XR
+    Nv2aHandRay hand_ray;
+    hand_active=nvkxr_hand_render_ray(&hand_ray);
+#endif
     s_hud_n = s_hud_fades = 0;
     s_hud_comp = UINT32_MAX;
+    for (i=0;i<s_st_n;++i) s_st_ev[i].hud=s_st_ev[i].aim_dot=0;
     for (i = 0; i < s_st_n; i++) {
         const StEv *e = &s_st_ev[i];
         if (e->s != P || e->kind != ST_EV_DRAW)
@@ -6212,6 +6237,7 @@ static void st_hud_mark(VkSurf *P)
         full = known && e->box[0] <= -0.97f && e->box[1] <= -0.97f && e->box[2] >= 0.97f && e->box[3] >= 0.97f;
         if (flat2d && known && !full) {
             e->hud = 1;
+            e->aim_dot = hand_active && nvk_hand_center_dot(e->box,e->vcount);
             s_hud_n++;
         } else if (full) {
             s_hud_fades++;
@@ -6430,6 +6456,37 @@ static int st_xr_spoil_trace_on(void)
     return s_xr_spoil_trace;
 }
 
+/* Tiny direction dot in the final eye image. The render area is bounded to
+ * its dark rim; no full-eye fragment pass or depth/collision claim. */
+static void st_hand_marker(StImg *eye, const float ndc[2])
+{
+    int x=(int)lroundf((ndc[0]+1.f)*.5f*eye->pw);
+    int y=(int)lroundf((ndc[1]+1.f)*.5f*eye->ph);
+    int inner=(int)lroundf(eye->pw*.001f), outer;
+    if (inner<1) inner=1;
+    outer=inner+1;
+    if (x-outer<0 || y-outer<0 || x+outer>=(int)eye->pw || y+outer>=(int)eye->ph) return;
+    VkRenderingAttachmentInfo ca={VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    VkRenderingInfo ri={VK_STRUCTURE_TYPE_RENDERING_INFO};
+    VkClearAttachment clear={0};
+    VkClearRect rect={0};
+    rect.rect.offset.x=x-outer;rect.rect.offset.y=y-outer;
+    rect.rect.extent.width=rect.rect.extent.height=(uint32_t)(2*outer+1);
+    rect.layerCount=1;
+    ca.imageView=eye->view;ca.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
+    ca.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;ca.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+    ri.renderArea=rect.rect;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&ca;
+    end_rendering();barrier_all();
+    p_begin_rendering(s_cb,&ri);s_in_render=1;s_rt=NULL;s_st_pass_c=VK_NULL_HANDLE;
+    clear.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;clear.clearValue.color.float32[3]=1.f;
+    vkCmdClearAttachments(s_cb,1,&clear,1,&rect);
+    rect.rect.offset.x=x-inner;rect.rect.offset.y=y-inner;
+    rect.rect.extent.width=rect.rect.extent.height=(uint32_t)(2*inner+1);
+    for (int c=0;c<3;++c) clear.clearValue.color.float32[c]=1.f;
+    vkCmdClearAttachments(s_cb,1,&clear,1,&rect);
+    end_rendering();barrier_all();
+}
+
 static void st_xr_flip(VkSurf *P, int race)
 {
     int k = nvkxr_back_slot(), e;
@@ -6437,6 +6494,9 @@ static void st_xr_flip(VkSurf *P, int race)
     float scale;
     uint32_t w, h;
     uint64_t t0 = hz_now();
+    Nv2aHandRay hand_ray;
+    float hand_ndc[2][2];
+    int hand_marker=0;
 
     if (k < 0 || !P || !s_drew_any)
         return;
@@ -6456,8 +6516,13 @@ static void st_xr_flip(VkSurf *P, int race)
         for (e = 0; e < 2; e++)
             if (!st_img(&s_xs_eye[k][e], w, h, 0))
                 race = 0;
+        if (nvkxr_hand_render_ray(&hand_ray)) {
+            hand_marker=nvk_hand_project(hand_ndc[0],&hand_ray,xe[0].pos,xe[0].quat,xe[0].tan) &&
+                nvk_hand_project(hand_ndc[1],&hand_ray,xe[1].pos,xe[1].quat,xe[1].tan);
+        }
     }
     s_xr_pub_hud = 0;
+    if (race) st_hud_mark(P);
     if (race && nvkxr_hud_panel()) {
         static int last_panel = -1;
         static int trace = -1;
@@ -6466,7 +6531,6 @@ static void st_xr_flip(VkSurf *P, int race)
             const char *value = getenv("RECOMP_XR_HUD_TRACE");
             trace = value && *value == '1';
         }
-        st_hud_mark(P);
         s_xr_pub_hud = st_hud(P, &s_xs_hud[k]);
         if (trace && last_panel != s_xr_pub_hud) {
             fprintf(stderr, "[vr-hud] actual route=%s marked=%u full-screen-kept=%u composite=%d events=%u\n",
@@ -6526,6 +6590,7 @@ static void st_xr_flip(VkSurf *P, int race)
                 } else {
                     st_replay(P, &s_xs_eye[k][e], &eyes[e], &st, s_xr_pub_hud ? ST_NOHUD : ST_ALL, NULL);
                 }
+                if (hand_marker) st_hand_marker(&s_xs_eye[k][e],hand_ndc[e]);
                 if (s_f->tq && (!paired || e == 1))
                     vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->tq, paired ? 3 : 2 + e);
             }
@@ -6534,6 +6599,16 @@ static void st_xr_flip(VkSurf *P, int race)
             s_f->tq_used = 2;
         s_xr_pub_stereo = 1;
         s_xr_stereo++;
+        if (nvkxr_hand_render_ray(&hand_ray)) {
+            static unsigned hand_frames;
+            if (++hand_frames==1 || hand_frames%300==0) {
+                unsigned removed=0;
+                for (uint32_t j=0;j<s_st_n;++j) removed+=s_st_ev[j].aim_dot!=0;
+                fprintf(stderr,"[vr-hand-marker] direction-depth=20m visible=%d removed-center-draws=%u ray=(%.5g,%.5g,%.5g)+(%.5g,%.5g,%.5g)\n",
+                    hand_marker,removed,(double)hand_ray.origin[0],(double)hand_ray.origin[1],(double)hand_ray.origin[2],
+                    (double)hand_ray.direction[0],(double)hand_ray.direction[1],(double)hand_ray.direction[2]);
+            }
+        }
         s_dyn_valid = 0;
         s_pipe_foreign = 1;
         s_cb_gen++;
