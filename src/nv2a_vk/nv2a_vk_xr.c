@@ -9,6 +9,7 @@
  * title's first pad and the HUD panel, as there.
  */
 #include "nv2a_vk_xr.h"
+#include "nv2a_vk_foveation_math.h"
 #include "../input/xinput_xbox.h"
 
 #include <math.h>
@@ -45,7 +46,12 @@ static struct {
     XrSession session;
     volatile int running, focused, quit;
     XrSpace local, view;
-    int refresh_ext, frame_controller;
+    int refresh_ext, frame_controller, gaze_ext;
+    XrAction gaze_action;
+    XrSpace gaze_space;
+    int actions_synced, gaze_have;
+    float gaze_dir[3], gaze_seen[3];
+    XrTime gaze_last_good, gaze_last_update;
     Nv2aVkXrCore core;
     /* the HUD panel */
     Swapchain hud;
@@ -82,6 +88,9 @@ static struct {
     pthread_mutex_t view_lock;
     XrView latest[2];
     int latest_valid, fake_views, force_render;
+    float latest_gaze[2][2];
+    int latest_gaze_mode;
+    uint64_t latest_views_ns;
     XrPosef anchor;
     int anchor_set;
     float world_scale;
@@ -171,7 +180,7 @@ int nvkxr_prepare(void)
     XrInstanceCreateInfo ici = { XR_TYPE_INSTANCE_CREATE_INFO };
     XrSystemGetInfo sgi = { XR_TYPE_SYSTEM_GET_INFO };
     XrExtensionProperties *exts;
-    const char *enable[4];
+    const char *enable[5];
     uint32_t n = 0, count;
 
     if (s_xr.prepared || !nvkxr_wanted())
@@ -199,6 +208,13 @@ int nvkxr_prepare(void)
     s_xr.refresh_ext = has_extension(exts, n, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     if (s_xr.refresh_ext)
         enable[count++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
+    {
+        const char *f = getenv("RECOMP_XR_FOVEATION");
+        s_xr.gaze_ext = f && !strcmp(f, "2")
+            && has_extension(exts, n, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+        if (s_xr.gaze_ext)
+            enable[count++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
+    }
     free(exts);
 
     snprintf(ici.applicationInfo.applicationName, sizeof ici.applicationInfo.applicationName, "FlatOut2VR");
@@ -467,6 +483,88 @@ static void quat_conj_rotate(const XrQuaternionf *q, const float v[3], float out
     out[2] = v[2] + w * tz + (x * ty - y * tx);
 }
 
+/* All gaze ownership stays on the XR thread. Project the head-relative gaze
+ * through the very same per-eye poses/FOVs that accompany the rendered frame. */
+static int gaze_update(XrTime now, const XrView views[2], float uv[2][2])
+{
+    XrActionStateGetInfo get = { XR_TYPE_ACTION_STATE_GET_INFO };
+    XrActionStatePose state = { XR_TYPE_ACTION_STATE_POSE };
+    XrEyeGazeSampleTimeEXT sample = { XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT };
+    XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION }, head = { XR_TYPE_SPACE_LOCATION };
+    const XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+    int mode = 2, i, e;
+    float local[3];
+    if (!s_xr.gaze_space || !s_xr.focused || !s_xr.actions_synced) {
+        s_xr.gaze_have = 0;
+        return 0;
+    }
+    get.action = s_xr.gaze_action;
+    loc.next = &sample;
+    if (XR_SUCCEEDED(xrGetActionStatePose(s_xr.session, &get, &state)) && state.isActive
+        && XR_SUCCEEDED(xrLocateSpace(s_xr.gaze_space, s_xr.view, now, &loc))
+        && (loc.locationFlags & need) == need
+        && (!sample.time || (sample.time <= now && now - sample.time <= 100000000))) {
+        const XrQuaternionf *q = &loc.pose.orientation;
+        float fresh[3] = { -2.f * (q->x * q->z + q->y * q->w),
+                          -2.f * (q->y * q->z - q->x * q->w),
+                          -(1.f - 2.f * (q->x * q->x + q->y * q->y)) };
+        if (isfinite(fresh[0]) && isfinite(fresh[1]) && isfinite(fresh[2]) && fresh[2] < -0.5f) {
+            float dt = s_xr.gaze_have ? (float)((now - s_xr.gaze_last_update) * 1e-9) : 0.f;
+            float len = 0.f, dot = 0.f, apart, k;
+            dt = fminf(0.1f, fmaxf(0.f, dt));
+            s_xr.gaze_last_update = now;
+            if (!s_xr.gaze_have) {
+                memcpy(s_xr.gaze_seen, fresh, sizeof fresh);
+                memcpy(s_xr.gaze_dir, fresh, sizeof fresh);
+            }
+            /* Proven Frame gaze filter: 12 ms smoothing, 1.5 degree leash. */
+            k = 1.f - expf(-dt / 0.012f);
+            for (i = 0; i < 3; i++) {
+                s_xr.gaze_seen[i] += (fresh[i] - s_xr.gaze_seen[i]) * k;
+                len += s_xr.gaze_seen[i] * s_xr.gaze_seen[i];
+            }
+            len = sqrtf(len);
+            for (i = 0; i < 3; i++) {
+                s_xr.gaze_seen[i] /= len > 1e-6f ? len : 1.f;
+                dot += s_xr.gaze_seen[i] * s_xr.gaze_dir[i];
+            }
+            apart = acosf(fminf(1.f, fmaxf(-1.f, dot))) * 57.29578f;
+            if (apart > 1.5f) {
+                len = 0.f;
+                for (i = 0; i < 3; i++) {
+                    s_xr.gaze_dir[i] = s_xr.gaze_seen[i] + (s_xr.gaze_dir[i] - s_xr.gaze_seen[i]) * (1.5f / apart);
+                    len += s_xr.gaze_dir[i] * s_xr.gaze_dir[i];
+                }
+                len = sqrtf(len);
+                for (i = 0; i < 3; i++) s_xr.gaze_dir[i] /= len > 1e-6f ? len : 1.f;
+            }
+            s_xr.gaze_last_good = sample.time ? sample.time : now;
+            s_xr.gaze_have = 1;
+            mode = 1;
+        }
+    }
+    /* A short blink holds the patch. Stale data, lost focus or inactive
+     * tracking for longer than 330 ms returns the generous forward profile. */
+    if (!nvkxr_gaze_hold_valid(s_xr.gaze_have, now, s_xr.gaze_last_good)) {
+        s_xr.gaze_have = 0;
+        return 0;
+    }
+    if (XR_FAILED(xrLocateSpace(s_xr.view, s_xr.local, now, &head))
+        || !(head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) return 0;
+    {
+        XrQuaternionf inverse = head.pose.orientation;
+        inverse.x = -inverse.x; inverse.y = -inverse.y; inverse.z = -inverse.z;
+        quat_conj_rotate(&inverse, s_xr.gaze_dir, local);
+    }
+    for (e = 0; e < 2; e++) {
+        float eye[3], tan[4] = { tanf(views[e].fov.angleLeft), tanf(views[e].fov.angleRight),
+                                 tanf(views[e].fov.angleUp), tanf(views[e].fov.angleDown) };
+        quat_conj_rotate(&views[e].pose.orientation, local, eye);
+        if (!nvkxr_gaze_project(eye, tan, uv[e])) return 0;
+    }
+    return mode;
+}
+
 /* Fixed eyes (RECOMP_XR_FAKE_VIEWS, and forced render without a pose): the
  * anchor at the origin, eyes fake_half to either side, 90-degree views,
  * turned left by the current fake yaw. */
@@ -498,7 +596,8 @@ int nvkxr_eyes(int k, nvkxr_eye eyes[2], float *scale)
 {
     XrView v[2];
     XrPosef a;
-    int e;
+    float gaze[2][2] = { { 0, 0 }, { 0, 0 } };
+    int e, gaze_mode = 0;
 
     if (!s_xr.started || k < 0)
         return 0;
@@ -507,6 +606,10 @@ int nvkxr_eyes(int k, nvkxr_eye eyes[2], float *scale)
         v[0] = s_xr.latest[0];
         v[1] = s_xr.latest[1];
         a = s_xr.anchor;
+        if (nvkxr_gaze_snapshot_fresh(now_ns(), s_xr.latest_views_ns)) {
+            gaze_mode = s_xr.latest_gaze_mode;
+            memcpy(gaze, s_xr.latest_gaze, sizeof gaze);
+        }
     } else if (s_xr.fake_views || s_xr.force_render) {
         fake_views(v);
         memset(&a, 0, sizeof a);
@@ -534,6 +637,8 @@ int nvkxr_eyes(int k, nvkxr_eye eyes[2], float *scale)
         eyes[e].tan[1] = tanf(v[e].fov.angleRight);
         eyes[e].tan[2] = tanf(v[e].fov.angleUp);
         eyes[e].tan[3] = tanf(v[e].fov.angleDown);
+        memcpy(eyes[e].gaze, gaze[e], sizeof eyes[e].gaze);
+        eyes[e].gaze_mode = gaze_mode;
     }
     *scale = s_xr.world_scale;
     return 1;
@@ -752,12 +857,30 @@ static void create_actions(void)
         suggest("/interaction_profiles/valve/index_controller", index, (int)(sizeof index / sizeof index[0]));
         suggest("/interaction_profiles/oculus/touch_controller", touch, (int)(sizeof touch / sizeof touch[0]));
     }
+    if (s_xr.gaze_ext) {
+        XrSystemEyeGazeInteractionPropertiesEXT gp = { XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT };
+        XrSystemProperties props = { XR_TYPE_SYSTEM_PROPERTIES };
+        props.next = &gp;
+        if (XR_SUCCEEDED(xrGetSystemProperties(s_xr.instance, s_xr.system, &props))
+            && gp.supportsEyeGazeInteraction) {
+            const Binding gaze[] = { { &s_xr.gaze_action, "/user/eyes_ext/input/gaze_ext/pose" } };
+            s_xr.gaze_action = make_action("eye_gaze", XR_ACTION_TYPE_POSE_INPUT, 0);
+            suggest("/interaction_profiles/ext/eye_gaze_interaction", gaze, 1);
+        }
+    }
     attach.countActionSets = 1;
     attach.actionSets = &s_xr.set;
     if (xr_ok(xrAttachSessionActionSets(s_xr.session, &attach), "xrAttachSessionActionSets")) {
         xbox_input_get_hook = pad_get;
         xbox_input_set_hook = pad_rumble;
         fprintf(stderr, "[openxr] controls attached: the controllers are pad 1 while focused\n");
+        if (s_xr.gaze_action) {
+            XrActionSpaceCreateInfo space = { XR_TYPE_ACTION_SPACE_CREATE_INFO };
+            space.action = s_xr.gaze_action;
+            space.poseInActionSpace.orientation.w = 1.0f;
+            if (xr_ok(xrCreateActionSpace(s_xr.session, &space, &s_xr.gaze_space), "gaze action space"))
+                fprintf(stderr, "[vr-gaze] EXT eye gaze action ready; invalid/unfocused data uses fixed forward\n");
+        }
     }
 }
 
@@ -834,6 +957,7 @@ static void sync_input(XrTime now)
     WORD buttons = 0;
     int view, h;
 
+    s_xr.actions_synced = 0;
     sync.countActiveActionSets = 1;
     sync.activeActionSets = &active;
     if (!s_xr.set || !s_xr.focused || !XR_SUCCEEDED(xrSyncActions(s_xr.session, &sync))) {
@@ -843,6 +967,7 @@ static void sync_input(XrTime now)
         s_xr.view_down = 0;
         return;
     }
+    s_xr.actions_synced = 1;
     memset(&pad, 0, sizeof pad);
     l = get_vec2(s_xr.stick_l);
     r = get_vec2(s_xr.stick_r);
@@ -1370,6 +1495,8 @@ static void frame(void)
     if (XR_SUCCEEDED(xrLocateViews(s_xr.session, &li, &vs, 2, &n, views)) && n == 2
             && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)
             && (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT)) {
+        float gaze[2][2] = { { 0 } };
+        int gaze_mode = gaze_update(fs.predictedDisplayTime, views, gaze);
         located = 1;
         pthread_mutex_lock(&s_xr.view_lock);
         if (!s_xr.anchor_set) {
@@ -1391,6 +1518,9 @@ static void frame(void)
         s_xr.latest[0] = views[0];
         s_xr.latest[1] = views[1];
         s_xr.latest_valid = 1;
+        memcpy(s_xr.latest_gaze, gaze, sizeof gaze);
+        s_xr.latest_gaze_mode = gaze_mode;
+        s_xr.latest_views_ns = now_ns();
         pthread_mutex_unlock(&s_xr.view_lock);
     }
 

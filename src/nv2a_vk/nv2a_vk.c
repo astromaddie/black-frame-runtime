@@ -47,8 +47,9 @@
  *                                    probe" below; _EVERY, _FROM, _IPD, _BIG,
  *                                    _YAW, _SCALE, _DRAWLOG). Instancing off.
  *   RECOMP_XR_MULTIVIEW=1           two-layer world replay (default off; single-sample)
- *   RECOMP_XR_FOVEATION=1           fixed-center native eye density map (default off;
- *                                    unsupported devices retain full-quality eyes)
+ *   RECOMP_XR_FOVEATION=1|2         native density map: 1 fixed, 2 gaze-aware multiview
+ *                                    (default off; fixed fallback without valid gaze)
+ *   RECOMP_XR_FOVEATION_TEST_GAZE=yaw,pitch  synthetic offset diagnostic, degrees
  *   RECOMP_XR_TRACE_SPOIL=1          log the first 12 world-frame spoil causes.
  */
 #include "nv2a_vk.h"
@@ -61,6 +62,8 @@
 #define VK_USE_PLATFORM_VI_NN 1
 #endif
 #include <vulkan/vulkan.h>
+#include "nv2a_vk_fdm_compat.h"
+#include "nv2a_vk_foveation_math.h"
 #if !defined(__SWITCH__)
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -72,7 +75,7 @@
 #else
 /* Built without OpenXR: the headset is never there. */
 #define NVKXR_SLOTS 3
-typedef struct { float pos[3], quat[4], tan[4]; } nvkxr_eye;
+typedef struct { float pos[3], quat[4], tan[4], gaze[2]; int gaze_mode; } nvkxr_eye;
 static int nvkxr_wanted(void) { return 0; }
 static int nvkxr_presenting(void) { return 0; }
 static int nvkxr_back_slot(void) { return -1; }
@@ -143,17 +146,21 @@ static VkFormat         s_depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
 static int              s_have_bc, s_have_depth_clamp;
 /* Immutable renderer-owned map: the XR thread only receives finished eyes.
  * Non-subsampled attachments preserve the existing copies, resolves and FXAA. */
-static int s_fdm_enabled;
+static int s_fdm_enabled, s_fdm_gaze_requested, s_fdm_offset_enabled;
+static VkExtent2D s_fdm_offset_granularity;
+static VkOffset2D s_fdm_offsets[2], s_pass_fdm_offsets[2];
+static uint32_t s_pass_fdm_offset_count;
+static PFN_vkCmdEndRendering2EXT p_end_rendering2;
 static VkExtent2D s_fdm_texel;
 typedef struct {
     VkImage image;
     VkImageView view;
     VkDeviceMemory mem;
     uint32_t width, height;
-    float center[2];
+    float center[2][2];
     int attempted;
 } FdmMap;
-static FdmMap s_fdm[2];
+static FdmMap s_fdm[4]; /* left, right, paired fixed, paired tracked */
 static VkImageView s_fdm_view;           /* current replay's immutable map */
 static int s_st_fdm_active;
 static int s_mv_enabled;
@@ -482,7 +489,18 @@ static void barrier_all(void)
 static void end_rendering(void)
 {
     if (s_in_render) {
-        p_end_rendering(s_cb);
+        if (s_pass_fdm_offset_count) {
+            VkRenderPassFragmentDensityMapOffsetEndInfoEXT offsets =
+                { VK_STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT };
+            VkRenderingEndInfoEXT end = { VK_STRUCTURE_TYPE_RENDERING_END_INFO_EXT };
+            offsets.fragmentDensityOffsetCount = s_pass_fdm_offset_count;
+            offsets.pFragmentDensityOffsets = s_pass_fdm_offsets;
+            end.pNext = &offsets;
+            p_end_rendering2(s_cb, &end);
+        } else {
+            p_end_rendering(s_cb);
+        }
+        s_pass_fdm_offset_count = 0;
         s_in_render = 0;
     }
 }
@@ -580,9 +598,9 @@ static void image_to_general(VkImage img, VkImageAspectFlags aspect)
 }
 
 /* layers: 1 = a 2D image, 6 = a cube map (cube view); levels: mip levels. */
-static int make_image_ml(uint32_t w, uint32_t h, uint32_t layers, uint32_t levels, VkFormat fmt,
-                         VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                         VkImage *img, VkImageView *view, VkDeviceMemory *mem)
+static int make_image_ml_flags(uint32_t w, uint32_t h, uint32_t layers, uint32_t levels, VkFormat fmt,
+                               VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImageCreateFlags flags,
+                               VkImage *img, VkImageView *view, VkDeviceMemory *mem)
 {
     VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -595,8 +613,9 @@ static int make_image_ml(uint32_t w, uint32_t h, uint32_t layers, uint32_t level
     ci.extent.depth = 1;
     ci.mipLevels = levels;
     ci.arrayLayers = layers;
+    ci.flags = flags;
     if (layers == 6)
-        ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = usage;
@@ -628,6 +647,13 @@ static int make_image_ml(uint32_t w, uint32_t h, uint32_t layers, uint32_t level
     }
     image_to_general(*img, aspect);
     return 1;
+}
+
+static int make_image_ml(uint32_t w, uint32_t h, uint32_t layers, uint32_t levels, VkFormat fmt,
+                         VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                         VkImage *img, VkImageView *view, VkDeviceMemory *mem)
+{
+    return make_image_ml_flags(w, h, layers, levels, fmt, usage, aspect, 0, img, view, mem);
 }
 
 static int make_image_n(uint32_t w, uint32_t h, uint32_t layers, VkFormat fmt,
@@ -2506,7 +2532,10 @@ static int ready(void)
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdm =
         { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT };
     VkPhysicalDeviceMultiviewFeatures mv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
-    const char *dext[4];
+    VkPhysicalDeviceFragmentDensityMapOffsetFeaturesEXT offset =
+        { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_OFFSET_FEATURES_EXT };
+    const char *dext[6];
+    uint32_t nfdm_ext = 0;
     uint32_t ndext = 0;
     const char *layers[1];
     uint32_t nlayers = 0;
@@ -2733,23 +2762,31 @@ static int ready(void)
      * No forced injection layer or OpenXR swapchain profile is involved. */
     {
         const char *e = getenv("RECOMP_XR_FOVEATION");
-        if (nvkxr_wanted() && e && !strcmp(e, "1") && !s_mv_enabled) {
+        if (nvkxr_wanted() && e && (!strcmp(e, "1") || !strcmp(e, "2"))) {
             uint32_t ne = 0, j;
-            int ext = 0;
+            int ext = 0, offset_ext = 0;
+            s_fdm_gaze_requested = !strcmp(e, "2");
             VkExtensionProperties *ep = NULL;
             if (vkEnumerateDeviceExtensionProperties(s_pd, NULL, &ne, NULL) == VK_SUCCESS && ne)
                 ep = calloc(ne, sizeof *ep);
             if (ep && vkEnumerateDeviceExtensionProperties(s_pd, NULL, &ne, ep) == VK_SUCCESS)
-                for (j = 0; j < ne; j++)
-                    if (!strcmp(ep[j].extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME))
-                        ext = 1;
+                for (j = 0; j < ne; j++) {
+                    if (!strcmp(ep[j].extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME)) ext = 1;
+                    if (!strcmp(ep[j].extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME)) offset_ext = 1;
+                }
             free(ep);
             if (ext) {
                 VkPhysicalDeviceFeatures2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
                 VkPhysicalDeviceProperties2 p = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
                 VkPhysicalDeviceFragmentDensityMapPropertiesEXT props =
                     { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT };
+                VkPhysicalDeviceFragmentDensityMapOffsetPropertiesEXT op =
+                    { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_OFFSET_PROPERTIES_EXT };
                 VkFormatProperties fp;
+                if (offset_ext && s_fdm_gaze_requested && s_mv_enabled) {
+                    fdm.pNext = &offset;
+                    props.pNext = &op;
+                }
                 q.pNext = &fdm;
                 p.pNext = &props;
                 vkGetPhysicalDeviceFeatures2(s_pd, &q);
@@ -2762,16 +2799,29 @@ static int ready(void)
                     && s_fdm_texel.width && s_fdm_texel.height;
                 if (s_fdm_enabled) {
                     fdm.fragmentDensityMapDynamic = VK_FALSE;
+                    fdm.pNext = s_mv_enabled ? &mv : NULL;
                     fvi.pNext = &fdm;
                     dext[ndext++] = VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME;
+                    nfdm_ext++;
+                    s_fdm_offset_granularity = op.fragmentDensityOffsetGranularity;
+                    s_fdm_offset_enabled = offset.fragmentDensityMapOffset
+                        && s_fdm_offset_granularity.width && s_fdm_offset_granularity.height;
+                    if (s_fdm_offset_enabled) {
+                        offset.pNext = fdm.pNext;
+                        fdm.pNext = &offset;
+                        dext[ndext++] = VK_EXT_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME;
+                        nfdm_ext++;
+                    }
                 }
             }
             fprintf(stderr, "[vr-foveation] %s (native fixed map, non-subsampled R32G32)\n",
                     s_fdm_enabled ? "supported" : "unsupported; full-quality fallback");
         }
     }
-    if (s_mv_enabled && getenv("RECOMP_XR_FOVEATION") && !strcmp(getenv("RECOMP_XR_FOVEATION"), "1"))
-        fprintf(stderr, "[vr-multiview] native foveation disabled for this multiview prototype\n");
+    if (s_fdm_enabled)
+        fprintf(stderr, "[vr-foveation] %s; native offset granularity %ux%u\n",
+                s_fdm_offset_enabled ? "gaze-aware multiview offsets available" : "fixed forward fallback/profile",
+                s_fdm_offset_granularity.width, s_fdm_offset_granularity.height);
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -2791,9 +2841,10 @@ static int ready(void)
         if (s_fdm_enabled) {
             /* An advertised optional feature must not prevent the baseline
              * renderer from starting (for example through a runtime layer). */
-            s_fdm_enabled = 0;
-            fvi.pNext = NULL;
-            dci.enabledExtensionCount = --ndext;
+            s_fdm_enabled = s_fdm_offset_enabled = 0;
+            fvi.pNext = s_mv_enabled ? &mv : NULL;
+            ndext -= nfdm_ext;
+            dci.enabledExtensionCount = ndext;
             fprintf(stderr, "[vr-foveation] device rejected density map (%d); full-quality fallback\n", result);
             continue;
         }
@@ -2805,6 +2856,13 @@ static int ready(void)
         }
         LOGE("Vulkan device creation failed (%d; needs push descriptors, dynamic vertex input, Vulkan 1.3)\n", result);
         return 0;
+    }
+    if (s_fdm_offset_enabled) {
+        p_end_rendering2 = (PFN_vkCmdEndRendering2EXT)vkGetDeviceProcAddr(s_dev, "vkCmdEndRendering2EXT");
+        if (!p_end_rendering2) {
+            s_fdm_offset_enabled = 0;
+            fprintf(stderr, "[vr-foveation] dynamic-rendering offsets unavailable; fixed forward fallback\n");
+        }
     }
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
     s_ts_period = pp.limits.timestampPeriod;
@@ -5049,14 +5107,16 @@ static int st_pair_image(StPair *p, uint32_t w, uint32_t h, int depth)
         | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                  : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     VkImageFormatProperties props;
+    VkImageCreateFlags flags = s_fdm_offset_enabled ? VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT : 0;
     if (p->all.img && p->all.pw == w && p->all.ph == h)
         return 1;
+retry:
     if (vkGetPhysicalDeviceImageFormatProperties(s_pd, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-                                                 usage, 0, &props) != VK_SUCCESS || props.maxArrayLayers < 2)
-        return 0;
+                                                 usage, flags, &props) != VK_SUCCESS || props.maxArrayLayers < 2)
+        goto optional_failed;
     st_pair_discard(p);
-    if (!make_image_ml(w, h, 2, 1, fmt, usage, aspect, &p->all.img, &p->all.view, &p->all.mem))
-        return 0;
+    if (!make_image_ml_flags(w, h, 2, 1, fmt, usage, aspect, flags, &p->all.img, &p->all.view, &p->all.mem))
+        goto optional_failed;
     p->all.pw = w; p->all.ph = h; p->all.samples = 1;
     for (e = 0; e < 2; e++) {
         VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -5073,6 +5133,14 @@ static int st_pair_image(StPair *p, uint32_t w, uint32_t h, int depth)
         }
     }
     return 1;
+optional_failed:
+    if (flags) {
+        s_fdm_offset_enabled = 0;
+        flags = 0;
+        fprintf(stderr, "[vr-foveation] offset attachment unavailable; fixed multiview fallback\n");
+        goto retry;
+    }
+    return 0;
 }
 
 static void st_pair_start(StPair *p, StStart *t, int depth)
@@ -5098,11 +5166,12 @@ static void st_pair_start(StPair *p, StStart *t, int depth)
  * (fragmentDensityMapDynamic is false on Frame). Upload on a separate command
  * buffer and wait for its fence once, without submitting/resetting the guest's
  * recorded frame, ring, or deferred resources. The map then stays immutable. */
-static int fdm_prepare(uint32_t w, uint32_t h, const StEye *eye)
+static int fdm_prepare_maps(uint32_t w, uint32_t h, const StEye *eyes, uint32_t layers, int tight)
 {
-    FdmMap *map = &s_fdm[eye->fdm_eye != 0];
-    const float *tan = eye->xe.tan;
-    float cx, cy;
+    FdmMap *map = &s_fdm[layers == 2 ? 2 + tight : eyes->fdm_eye != 0];
+    const float inner = tight ? 0.25f : 0.55f, middle_radius = tight ? 0.65f : 0.90f;
+    float center[2][2];
+    uint32_t layer;
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -5126,18 +5195,21 @@ static int fdm_prepare(uint32_t w, uint32_t h, const StEye *eye)
 
     if (!s_fdm_enabled)
         return 0;
-    if (!(tan[0] < 0 && tan[1] > 0 && tan[2] > 0 && tan[3] < 0))
-        return 0;
-    cx = -tan[0] / (tan[1] - tan[0]);
-    cy = tan[2] / (tan[2] - tan[3]); /* stored rows run top to bottom */
+    for (layer = 0; layer < layers; layer++) {
+        const float *tan = eyes[layer].xe.tan;
+        if (!(tan[0] < 0 && tan[1] > 0 && tan[2] > 0 && tan[3] < 0)) return 0;
+        center[layer][0] = -tan[0] / (tan[1] - tan[0]);
+        center[layer][1] = tan[2] / (tan[2] - tan[3]); /* top-down stored rows */
+    }
     if (map->attempted) {
         /* Runtime FOVs vary slightly between frames. A forward center within
          * half a density texel uses the same quantized map. Larger changes or
          * a new extent fall back; never rewrite an in-flight immutable map. */
-        if (!map->view || map->width != w || map->height != h
-            || fabsf(map->center[0] - cx) > 0.5f * s_fdm_texel.width / w
-            || fabsf(map->center[1] - cy) > 0.5f * s_fdm_texel.height / h)
-            return 0;
+        if (!map->view || map->width != w || map->height != h) return 0;
+        for (layer = 0; layer < layers; layer++)
+            if (fabsf(map->center[layer][0] - center[layer][0]) > 0.5f * s_fdm_texel.width / w
+                || fabsf(map->center[layer][1] - center[layer][1]) > 0.5f * s_fdm_texel.height / h)
+                return 0;
         s_fdm_view = map->view;
         return 1;
     }
@@ -5147,7 +5219,10 @@ static int fdm_prepare(uint32_t w, uint32_t h, const StEye *eye)
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = VK_FORMAT_R32G32_SFLOAT;
     ici.extent = (VkExtent3D){ mw, mh, 1 };
-    ici.mipLevels = ici.arrayLayers = 1;
+    ici.mipLevels = 1;
+    ici.arrayLayers = layers;
+    if (layers == 2 && s_fdm_offset_enabled)
+        ici.flags = VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -5156,31 +5231,33 @@ static int fdm_prepare(uint32_t w, uint32_t h, const StEye *eye)
     map->mem = alloc_mem(rq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (!map->mem || vkBindImageMemory(s_dev, map->image, map->mem, 0) != VK_SUCCESS) goto done;
     vi.image = map->image;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.viewType = layers == 2 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = ici.format;
-    vi.subresourceRange = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    vi.subresourceRange = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers };
     if (vkCreateImageView(s_dev, &vi, NULL, &map->view) != VK_SUCCESS) goto done;
-    bci.size = (VkDeviceSize)mw * mh * 2 * sizeof(float);
+    bci.size = (VkDeviceSize)mw * mh * layers * 2 * sizeof(float);
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (vkCreateBuffer(s_dev, &bci, NULL, &staging) != VK_SUCCESS) goto done;
     vkGetBufferMemoryRequirements(s_dev, staging, &rq);
     staging_mem = alloc_mem(rq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (!staging_mem || vkBindBufferMemory(s_dev, staging, staging_mem, 0) != VK_SUCCESS) goto done;
     if (vkMapMemory(s_dev, staging_mem, 0, bci.size, 0, (void **)&pixels) != VK_SUCCESS) goto done;
-    for (y = 0; y < mh; y++) {
+    for (layer = 0; layer < layers; layer++) {
+      for (y = 0; y < mh; y++) {
         for (x = 0; x < mw; x++) {
             /* Radius is relative to half the eye width/height. Keep a generous
              * central disc full density, then 2x2 and 4x4 requested fragments.
              * The driver may choose finer fragments; the eye stays full size. */
-            float dx = 2.0f * (((float)x + 0.5f) / mw - cx);
-            float dy = 2.0f * (((float)y + 0.5f) / mh - cy);
+            float dx = 2.0f * (((float)x + 0.5f) / mw - center[layer][0]);
+            float dy = 2.0f * (((float)y + 0.5f) / mh - center[layer][1]);
             float r2 = dx * dx + dy * dy;
             float density;
-            if (r2 <= 0.55f * 0.55f) density = 1.0f, full++;
-            else if (r2 <= 0.90f * 0.90f) density = 0.5f, middle++;
+            if (r2 <= inner * inner) density = 1.0f, full++;
+            else if (r2 <= middle_radius * middle_radius) density = 0.5f, middle++;
             else density = 0.25f, outer++;
-            pixels[2 * (y * mw + x)] = pixels[2 * (y * mw + x) + 1] = density;
+            pixels[2 * ((layer * mh + y) * mw + x)] = pixels[2 * ((layer * mh + y) * mw + x) + 1] = density;
         }
+      }
     }
     vkUnmapMemory(s_dev, staging_mem);
     pci.queueFamilyIndex = s_qfam;
@@ -5200,7 +5277,7 @@ static int fdm_prepare(uint32_t w, uint32_t h, const StEye *eye)
     bar.subresourceRange = vi.subresourceRange;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, NULL, 0, NULL, 1, &bar);
-    copy.imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers };
     copy.imageExtent = ici.extent;
     vkCmdCopyBufferToImage(cb, staging, map->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -5219,12 +5296,15 @@ static int fdm_prepare(uint32_t w, uint32_t h, const StEye *eye)
     if (result != VK_SUCCESS || vkWaitForFences(s_dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) goto done;
     map->width = w;
     map->height = h;
-    map->center[0] = cx;
-    map->center[1] = cy;
+    memcpy(map->center, center, layers * sizeof center[0]);
     s_fdm_view = map->view;
     ok = 1;
-    fprintf(stderr, "[vr-foveation] active: eye %d, fixed forward center %.4f,%.4f, eye %ux%u, map %ux%u R32G32;"
-            " texels full=%u half=%u quarter=%u; radii 0.55/0.90\n", eye->fdm_eye, cx, cy, w, h, mw, mh, full, middle, outer);
+    fprintf(stderr, "[vr-foveation] active: %u layers, eye %ux%u, map %ux%u R32G32;"
+            " texels full=%u half=%u quarter=%u; radii %.2f/%.2f (%s)\n",
+            layers, w, h, mw, mh, full, middle, outer, inner, middle_radius, tight ? "gaze" : "fixed fallback");
+    for (layer = 0; layer < layers; layer++)
+        fprintf(stderr, "[vr-foveation] layer %u fixed forward center %.4f,%.4f\n",
+                layer, center[layer][0], center[layer][1]);
 done:
     if (fence) vkDestroyFence(s_dev, fence, NULL);
     if (pool) vkDestroyCommandPool(s_dev, pool, NULL);
@@ -5241,6 +5321,11 @@ done:
         fprintf(stderr, "[vr-foveation] map initialization failed; full-quality fallback\n");
     }
     return ok;
+}
+
+static int fdm_prepare(uint32_t w, uint32_t h, const StEye *eye)
+{
+    return fdm_prepare_maps(w, h, eye, 1, 0);
 }
 
 static void st_begin(StImg *c, StImg *d)
@@ -5282,6 +5367,9 @@ static void st_begin(StImg *c, StImg *d)
         fdm.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
         ri.pNext = &fdm;
     }
+    s_pass_fdm_offset_count = s_st_fdm_active && s_st_view_mask == 3 && s_fdm_offset_enabled ? 2 : 0;
+    if (s_pass_fdm_offset_count)
+        memcpy(s_pass_fdm_offsets, s_fdm_offsets, sizeof s_pass_fdm_offsets);
     p_begin_rendering(s_cb, &ri);
     s_in_render = 1;
     s_rt = NULL;
@@ -5686,11 +5774,11 @@ static int st_mv_world(const StEv *e)
         && e->vp[0] > 0.0f && e->vp[1] < 0.0f;
 }
 
-static VkPipeline st_mv_pipeline(const StEv *e)
+static VkPipeline st_mv_pipeline(const StEv *e, int foveated)
 {
     PipeKey k = e->key;
     k.samples = 1;
-    k.fdm = 0;
+    k.fdm = foveated;
     k.mv = e->world == 2 && s_st_h1 ? 2 : 1;
     return pipe_get(&k);
 }
@@ -5725,15 +5813,74 @@ static int st_replay_pair(VkSurf *P, uint32_t w, uint32_t h, const StEye eyes[2]
         fprintf(stderr, "[vr-multiview] MSAA uses multipass fallback\n");
         return 0;
     }
-    /* Resolve optional pipelines before producing any eye contents. On
-     * failure the caller replays the unchanged recorded frame normally. */
+    /* Allocate every paired attachment before selecting an offset profile:
+     * unsupported optional image flags can then fall back without changing
+     * the map or offsets halfway through a recorded frame. */
+    if (!st_pair_image(&s_mv_color, w, h, 0)) goto fail;
     for (i = 0; i < s_st_n; i++) {
         const StEv *e = &s_st_ev[i];
-        if (e->s == P && e->s_ident == P->ident && st_mv_world(e) && !st_mv_pipeline(e))
-            goto fail;
+        if (e->s != P || e->s_ident != P->ident || !e->d || (mode == ST_NOHUD && e->hud)) continue;
+        for (j = 0; j < 2 && depth_ident[j] && depth_ident[j] != e->d_ident; j++) { }
+        if (j == 2 || !st_pair_image(&s_mv_depth[j], w, h, 1)) goto fail;
+        depth_ident[j] = e->d_ident;
     }
-    if (!st_pair_image(&s_mv_color, w, h, 0))
-        goto fail;
+    memset(depth_ident, 0, sizeof depth_ident);
+    if (s_fdm_enabled) {
+        static uint64_t counts[4], frames;
+        static int diagnostic_checked, diagnostic;
+        static float diagnostic_dir[3];
+        int gaze_mode = s_fdm_gaze_requested && s_fdm_offset_enabled
+            && eyes[0].xe.gaze_mode && eyes[1].xe.gaze_mode ? eyes[0].xe.gaze_mode : 0;
+        float uv[2][2];
+        if (!diagnostic_checked) {
+            const char *env = getenv("RECOMP_XR_FOVEATION_TEST_GAZE");
+            float yaw, pitch;
+            char tail;
+            diagnostic_checked = 1;
+            if (env && s_fdm_gaze_requested && s_fdm_offset_enabled
+                && sscanf(env, "%f,%f%c", &yaw, &pitch, &tail) == 2
+                && isfinite(yaw) && isfinite(pitch) && fabsf(yaw) <= 45.f && fabsf(pitch) <= 45.f) {
+                diagnostic = 1;
+                yaw *= 0.0174532925f; pitch *= 0.0174532925f;
+                diagnostic_dir[0] = sinf(yaw) * cosf(pitch);
+                diagnostic_dir[1] = sinf(pitch);
+                diagnostic_dir[2] = -cosf(yaw) * cosf(pitch);
+                fprintf(stderr, "[vr-gaze] SYNTHETIC diagnostic direction %s degrees; not tracked gaze\n", env);
+            } else if (env) fprintf(stderr, "[vr-gaze] synthetic diagnostic rejected (requires offsets and yaw,pitch within +/-45 degrees)\n");
+        }
+        for (layer = 0; layer < 2; layer++) {
+            memcpy(uv[layer], eyes[layer].xe.gaze, sizeof uv[layer]);
+            if (diagnostic && s_fdm_offset_enabled && nvkxr_gaze_project(diagnostic_dir, eyes[layer].xe.tan, uv[layer])) gaze_mode = 3;
+        }
+        foveated = fdm_prepare_maps(w, h, eyes, 2, gaze_mode != 0);
+        memset(s_fdm_offsets, 0, sizeof s_fdm_offsets);
+        if (foveated && gaze_mode) {
+            const FdmMap *map = &s_fdm[3];
+            for (layer = 0; layer < 2; layer++) {
+                s_fdm_offsets[layer].x = nvkxr_density_offset(uv[layer][0], map->center[layer][0], w, s_fdm_offset_granularity.width);
+                s_fdm_offsets[layer].y = nvkxr_density_offset(uv[layer][1], map->center[layer][1], h, s_fdm_offset_granularity.height);
+            }
+        }
+        counts[gaze_mode]++;
+        if (!(frames++ % 300))
+            fprintf(stderr, "[vr-offset] active=%d mode=%s frames fixed=%llu tracked=%llu held=%llu synthetic=%llu; L=(%d,%d) R=(%d,%d) pixels\n",
+                    foveated, gaze_mode == 3 ? "synthetic" : gaze_mode == 2 ? "held" : gaze_mode == 1 ? "tracked" : "fixed",
+                    (unsigned long long)counts[0], (unsigned long long)counts[1], (unsigned long long)counts[2], (unsigned long long)counts[3],
+                    s_fdm_offsets[0].x, s_fdm_offsets[0].y, s_fdm_offsets[1].x, s_fdm_offsets[1].y);
+    }
+    /* Resolve optional pipelines before producing any eye contents. An FDM
+     * pipeline failure retries full-quality multiview; only an ordinary MV
+     * failure returns to the existing multipass replay. */
+preflight:
+    for (i = 0; i < s_st_n; i++) {
+        const StEv *e = &s_st_ev[i];
+        if (e->s == P && e->s_ident == P->ident && st_mv_world(e) && !st_mv_pipeline(e, foveated)) {
+            if (!foveated) goto fail;
+            foveated = s_fdm_enabled = 0;
+            fprintf(stderr, "[vr-foveation] paired pipeline failed; full-quality multiview fallback\n");
+            goto preflight;
+        }
+    }
     s_st_fdm_active = 0;
     s_st_view_mask = 0;
     st_pair_start(&s_mv_color, st_start_find(P->ident, 0), 0);
@@ -5746,10 +5893,11 @@ static int st_replay_pair(VkSurf *P, uint32_t w, uint32_t h, const StEye eyes[2]
             continue;
         }
         if (st_mv_world(e)) {
-            VkPipeline pipe = st_mv_pipeline(e);
+            VkPipeline pipe = st_mv_pipeline(e, foveated);
             dep = st_pair_depth(e, w, h, depth_ident);
             if (!pipe || (e->d && !dep)) goto fail;
             s_st_view_mask = 3;
+            s_st_fdm_active = foveated;
             if (!st_draw_event(e, P, &s_mv_color.all, dep ? &dep->all : NULL,
                                eyes, &st, 1, 0, pipe, &foveated)) goto fail;
             worlds++;
@@ -5764,6 +5912,7 @@ static int st_replay_pair(VkSurf *P, uint32_t w, uint32_t h, const StEye eyes[2]
             if (next->s == P && next->s_ident == P->ident && st_mv_world(next)) break;
         }
         s_st_view_mask = 0;
+        s_st_fdm_active = 0;
         for (layer = 0; layer < 2; layer++) {
             for (j = i; j < end; j++) {
                 StImg *col = &s_mv_color.eye[layer], *d;
@@ -5799,6 +5948,7 @@ static int st_replay_pair(VkSurf *P, uint32_t w, uint32_t h, const StEye eyes[2]
     end_rendering();
     barrier_all();
     s_st_view_mask = 0;
+    s_st_fdm_active = 0;
     if (!s_mv_announced) {
         s_mv_announced = 1;
         fprintf(stderr, "[vr-multiview] active: %ux%u x2 layers; %u paired world draws, %u single-eye draws\n",

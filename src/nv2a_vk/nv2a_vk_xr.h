@@ -66,6 +66,8 @@ typedef struct {
  * down; left and down negative). */
 typedef struct {
     float pos[3], quat[4], tan[4];
+    float gaze[2];             /* projected top-down UV, same located-view snapshot */
+    int gaze_mode;             /* 0 fixed fallback, 1 tracked, 2 brief blink hold */
 } nvkxr_eye;
 
 /* RECOMP_XR=1 asked for it (and, after nvkxr_prepare, the runtime is up). */
