@@ -652,10 +652,26 @@ int nvkxr_hud_panel(void)
 void nvkxr_eye_size(uint32_t *w, uint32_t *h)
 {
     static float k = -1.0f;
+    static uint32_t pixels;
     if (k < 0.0f) {
+        const char *e = getenv("RECOMP_XR_EYE_SIZE");
         k = env_float("RECOMP_XR_EYE_SCALE", 1.0f);
         if (!(k > 0.05f && k <= 2.0f))
             k = 1.0f;
+        if (e && *e) {
+            char *end;
+            unsigned long n = strtoul(e, &end, 10);
+            if (end != e && !*end && n >= 256 && n <= 4096) {
+                pixels = (uint32_t)n;
+                fprintf(stderr, "[openxr] fixed eye target %ux%u\n", pixels, pixels);
+            } else {
+                fprintf(stderr, "[openxr] invalid RECOMP_XR_EYE_SIZE; using recommended scale\n");
+            }
+        }
+    }
+    if (pixels) {
+        *w = *h = pixels;
+        return;
     }
     *w = (uint32_t)((float)s_xr.config_views[0].recommendedImageRectWidth * k + 0.5f);
     *h = (uint32_t)((float)s_xr.config_views[0].recommendedImageRectHeight * k + 0.5f);
