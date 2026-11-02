@@ -28,6 +28,15 @@ from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      detect_setjmp_helpers, _func_ident, _operand_width)
 
 
+def _render_unresolved_stub(addr, name, popped):
+    """Emit the optional diagnostic before consuming the guest return."""
+    stack_pop = 4 + popped
+    note = f"ret {popped}" if popped else "not detected"
+    return (f"void {name}(void) {{ "
+            f"RECOMP_UNRESOLVED_STUB_HIT(0x{addr:08X}u); "
+            f"g_esp += {stack_pop}; /* 0x{addr:08X}: {note} */ }}")
+
+
 def _merge_flag_states(states):
     """Merge comparable snapshots without requiring identical source operands.
 
@@ -3450,11 +3459,8 @@ class BatchTranslator:
             stub_lines.append("")
             for addr in sorted(unresolved):
                 popped = self.translator._stub_ret_bytes(addr)
-                note = (f"ret {popped}" if popped else "not detected")
-                stub_lines.append(
-                    f"void {unresolved[addr]}(void) {{ g_esp += {4 + popped}; "
-                    f"/* 0x{addr:08X}: {note} */ }}"
-                )
+                stub_lines.append(_render_unresolved_stub(
+                    addr, unresolved[addr], popped))
             stub_lines.append("")
 
             write_if_changed(stub_path, "\n".join(stub_lines))

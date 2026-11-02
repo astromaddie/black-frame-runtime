@@ -168,6 +168,14 @@ extern uint32_t g_xbox_code_hi;
  * reached through a per-function pointer in lifted code (recomp_regs.h). */
 #include <xbox/recomp_regs.h>
 
+/* Optional diagnostics for unresolved call-target stubs. */
+#ifdef RECOMP_TRACE_UNRESOLVED_STUBS
+void recomp_unresolved_stub_log(uint32_t target_va);
+#define RECOMP_UNRESOLVED_STUB_HIT(va) recomp_unresolved_stub_log(va)
+#else
+#define RECOMP_UNRESOLVED_STUB_HIT(va) ((void)0)
+#endif
+
 /* x87 stack. Per-thread for the same reason the integer registers are:
  * arguments are passed in st(0)/st(1) across call boundaries. */
 
