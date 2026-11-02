@@ -46,6 +46,7 @@
  *                                    next to RECOMP_GL_DUMP's frames ("Stereo
  *                                    probe" below; _EVERY, _FROM, _IPD, _BIG,
  *                                    _YAW, _SCALE, _DRAWLOG). Instancing off.
+ *   RECOMP_XR_TRACE_SPOIL=1          log the first 12 world-frame spoil causes.
  */
 #include "nv2a_vk.h"
 #include "../nv2a_gl/gl_psh.h"
@@ -309,8 +310,10 @@ static void frame_begin(void)
     }
 }
 
+enum { ST_FLUSH_RING_FULL, ST_FLUSH_SEMAPHORE_SYNC, ST_FLUSH_READBACK, ST_FLUSH_KINDS };
+
 /* Space in this frame's ring: returns the offset, *ptr the mapping. */
-static int flush_frame_wait(void);
+static int flush_frame_wait(unsigned reason);
 static VkDeviceSize ring_alloc(VkDeviceSize size, VkDeviceSize align, void **ptr)
 {
     VkDeviceSize at = (s_f->ring_off + align - 1) & ~(align - 1);
@@ -320,7 +323,7 @@ static VkDeviceSize ring_alloc(VkDeviceSize size, VkDeviceSize align, void **ptr
         static int warned;
         if (!warned++)
             LOGE("frame ring (%u MB) full: flushing mid-frame\n", RING_BYTES >> 20);
-        if (!flush_frame_wait()) {
+        if (!flush_frame_wait(ST_FLUSH_RING_FULL)) {
             *ptr = NULL;
             return 0;
         }
@@ -371,7 +374,8 @@ static int st_on(void)
     return s_st_on;
 }
 static uint32_t s_ident_seq;            /* VkSurf / VkDepthBuf identities */
-static uint32_t s_flush_seq;            /* flush_frame_wait calls (ring resets) */
+static uint32_t s_flush_seq;            /* flushes that invalidate recorded ring data */
+static uint32_t s_flush_count[ST_FLUSH_KINDS];
 static void pend_flush(void);
 
 #define VK_MAX_SURF 32
@@ -2804,8 +2808,9 @@ static int ready(void)
 }
 
 /* Submit recorded work and wait, then keep recording in the same frame. */
-static int flush_frame_wait(void)
+static int flush_frame_wait(unsigned reason)
 {
+    int preserve_recorded_data = reason == ST_FLUSH_SEMAPHORE_SYNC;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     VkResult result;
@@ -2840,8 +2845,14 @@ static int flush_frame_wait(void)
         s_state = -1;
         return 0;
     }
-    garbage_free(s_f);
-    s_f->ring_off = 0;
+    /* A guest semaphore release needs completed GPU work, not recycled CPU
+     * uploads. Stereo replay still refers to those ring offsets and to any
+     * deferred resources recorded earlier in this frame. Keep both alive;
+     * ring exhaustion and explicit readback still use the existing reset. */
+    if (!preserve_recorded_data) {
+        garbage_free(s_f);
+        s_f->ring_off = 0;
+    }
     result = vkResetCommandPool(s_dev, s_f->pool, 0);
     if (result != VK_SUCCESS) {
         LOGE("semaphore/frame flush: vkResetCommandPool failed (%d)\n", (int)result);
@@ -2857,7 +2868,10 @@ static int flush_frame_wait(void)
     }
     s_cb_gen++;
     s_dyn_valid = 0;
-    s_flush_seq++;
+    if (!preserve_recorded_data)
+        s_flush_seq++;
+    if (reason < ST_FLUSH_KINDS)
+        s_flush_count[reason]++;
     return 1;
 }
 
@@ -2872,7 +2886,7 @@ static int vk_semaphore_sync(void)
     pend_flush();
     if (s_state < 0)
         return 0;
-    return flush_frame_wait();
+    return flush_frame_wait(ST_FLUSH_SEMAPHORE_SYNC);
 }
 
 /* ── Render state ─────────────────────────────────────────────────── */
@@ -3232,7 +3246,7 @@ static uint32_t s_st_n, s_st_cap;
 static int      s_st_rec;               /* this frame is recorded */
 static int      s_st_touch;             /* ...and its surfaces' start kept (probe frames) */
 static const char *s_st_bad;            /* why it cannot be replayed */
-static uint32_t s_st_flush0;
+static uint32_t s_st_flush0, s_st_flush_count0[ST_FLUSH_KINDS];
 static uint32_t s_st_stamp;             /* bumped per recorded frame */
 static float    s_st_last_proj[6];      /* the frame's last world draw's projection */
 static int      s_st_have_proj;
@@ -4413,7 +4427,7 @@ static void dump_surface(VkSurf *s, const char *path)
     rg.imageExtent.height = s->ph;
     rg.imageExtent.depth = 1;
     vkCmdCopyImageToBuffer(s_cb, s->image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &rg);
-    if (!flush_frame_wait()) {
+    if (!flush_frame_wait(ST_FLUSH_READBACK)) {
         vkDestroyBuffer(s_dev, buf, NULL);
         vkFreeMemory(s_dev, mem, NULL);
         return;
@@ -5610,6 +5624,17 @@ static StImg    s_xs_flat[NVKXR_SLOTS], s_xs_eye[NVKXR_SLOTS][2], s_xs_hud[NVKXR
 static int      s_xr_pub = -1, s_xr_pub_stereo, s_xr_pub_hud;
 static uint32_t s_xr_stereo, s_xr_cinema, s_xr_spoilt, s_xr_noviews;
 static double   s_xr_cpu_ms;
+static int      s_xr_spoil_trace = -1;
+static unsigned s_xr_spoil_trace_count;
+
+static int st_xr_spoil_trace_on(void)
+{
+    if (s_xr_spoil_trace < 0) {
+        const char *e = getenv("RECOMP_XR_TRACE_SPOIL");
+        s_xr_spoil_trace = e && *e && *e != '0';
+    }
+    return s_xr_spoil_trace;
+}
 
 static void st_xr_flip(VkSurf *P, int race)
 {
@@ -5774,14 +5799,23 @@ static void st_flip(VkSurf *P, const char *prefix)
     StStats st[ST_VARIANTS], xst[ST_XVARIANTS];
     static int logged;
     uint32_t v, i, worlds = 0;
+    uint32_t ring_flushes = s_flush_count[ST_FLUSH_RING_FULL] - s_st_flush_count0[ST_FLUSH_RING_FULL];
+    uint32_t sync_flushes = s_flush_count[ST_FLUSH_SEMAPHORE_SYNC] - s_st_flush_count0[ST_FLUSH_SEMAPHORE_SYNC];
+    uint32_t readback_flushes = s_flush_count[ST_FLUSH_READBACK] - s_st_flush_count0[ST_FLUSH_READBACK];
     const char *bad = s_st_bad;
     int probe = s_st_touch;
 
     s_st_rec = 0;
     s_st_touch = 0;
     s_st_frames++;
-    if (!bad && s_flush_seq != s_st_flush0)
-        bad = "the ring was reset mid-frame (full ring or a read-back)";
+    if (!bad && s_flush_seq != s_st_flush0) {
+        if (readback_flushes)
+            bad = "read-back reset the frame ring mid-frame";
+        else if (ring_flushes)
+            bad = "frame ring filled and reset mid-frame";
+        else
+            bad = "the frame ring was reset mid-frame";
+    }
     if (!bad && s_overlay_flip)
         bad = "a movie overlay frame";
     if (!bad && !P)
@@ -5790,6 +5824,21 @@ static void st_flip(VkSurf *P, const char *prefix)
         for (i = 0; i < s_st_n; i++)
             if (s_st_ev[i].s == P && s_st_ev[i].s_ident == P->ident && s_st_ev[i].world)
                 worlds++;
+    if (bad && nvkxr_presenting() && !s_overlay_flip && P && worlds >= ST_XR_WORLD
+            && st_xr_spoil_trace_on()
+            && s_xr_spoil_trace_count < 12) {
+        const char *cause = s_st_bad ? "recorder" : s_flush_seq != s_st_flush0 ? "ring-reset"
+                          : s_overlay_flip ? "overlay" : !P ? "no-present" : "other";
+        fprintf(stderr,
+                "[vr-spoil] frame=%u cause=%s reason=%s event-bad=%s flushes=%u"
+                " (ring-full=%u semaphore-sync=%u readback=%u) events=%u worlds=%u"
+                " surface=%08X %ux%u overlay=%u executor=%08X\n",
+                s_frame, cause, bad, s_st_bad ? s_st_bad : "none",
+                s_flush_seq - s_st_flush0, ring_flushes, sync_flushes, readback_flushes,
+                s_st_n, worlds, P ? P->va : 0, P ? P->w : 0, P ? P->h : 0,
+                s_overlay_flip, nv2a_pb_flip_va);
+        s_xr_spoil_trace_count++;
+    }
     if (probe) {
         st_scan();
         fprintf(stderr, "[stereo] frame %u: presented %08X, executor flip %08X, %ux%u stored %ux%u;"
@@ -5971,6 +6020,7 @@ static void st_arm(int dump_every)
         s_st_stamp++;
         s_st_have_proj = 0;
         s_st_flush0 = s_flush_seq;
+        memcpy(s_st_flush_count0, s_flush_count, sizeof s_st_flush_count0);
     }
 }
 
