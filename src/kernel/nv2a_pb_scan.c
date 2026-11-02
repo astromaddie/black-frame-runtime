@@ -215,6 +215,10 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
     }
     return 1;
 }
+/* Exact current PB parameter for optional title pose metadata. It is not a
+ * command and does not alter GET/PUT, execution or retirement. */
+_Thread_local uint32_t nv2a_pb_method_address = UINT32_MAX;
+
 static uint32_t s_get = 0xFFFFFFFFu, s_ret;
 static int      s_in_call;
 
@@ -332,7 +336,11 @@ void nv2a_pb_scan(uint32_t put_phys)
                  * acts. Keeping them on one decode means they can never
                  * disagree about what the stream said. */
                 if (s_exec_enabled)
+                {
+                    nv2a_pb_method_address = s_get;
                     nv2a_pb_exec_method(subch, m, param);
+                    nv2a_pb_method_address = UINT32_MAX;
+                }
                 s_get = (s_get + 4) & PB_PHYS_MASK;
                 words++;
             }

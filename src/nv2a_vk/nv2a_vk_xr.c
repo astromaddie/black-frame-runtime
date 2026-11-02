@@ -10,6 +10,8 @@
  */
 #include "nv2a_vk_xr.h"
 #include "nv2a_vk_foveation_math.h"
+#include "nv2a_vk_epoch.h"
+#include "nv2a_vk_hand_math.h"
 #include "../input/xinput_xbox.h"
 
 #include <math.h>
@@ -62,6 +64,11 @@ static struct {
     XrAction stick_l, stick_r, trigger_l, trigger_r, a, b, x, y, bumper_l, bumper_r, menu, view_button,
              thumb_l, thumb_r, dpad_up, dpad_down, dpad_left, dpad_right, haptic;
     XrPath hand[2];
+    XrAction hand_aim, hand_grip;
+    XrSpace hand_space[2][2]; /* hand, aim/grip */
+    int dominant_hand, latest_hand_valid;
+    Nv2aHandSample latest_hand;
+    uint64_t hand_sequence;
     pthread_mutex_t pad_lock;
     XBOX_INPUT_STATE pad;
     int pad_valid, rumble_pending;
@@ -119,6 +126,20 @@ static struct {
     void *dump_map;
 } s_xr = { .wanted = -1, .slot_lock = PTHREAD_MUTEX_INITIALIZER, .view_lock = PTHREAD_MUTEX_INITIALIZER,
            .pad_lock = PTHREAD_MUTEX_INITIALIZER, .back = -1, .ready = -1, .front = -1 };
+
+/* view_lock protects queue ownership and immutable snapshots. The producer
+ * is the guest main thread; the consumer is the PB scanner/render thread. */
+typedef struct {
+    XrView view[2];
+    XrPosef anchor;
+    float gaze[2][2], scale;
+    int gaze_mode;
+    Nv2aHandSample hand;
+} HandEpoch;
+static NvkEpochQueue s_hand_epochs;
+static HandEpoch s_hand_epoch[NVK_EPOCH_SLOTS], s_render_epoch;
+static _Thread_local int s_hand_producer = -1;
+static int s_render_epoch_valid;
 
 static uint64_t now_ns(void)
 {
@@ -410,6 +431,11 @@ static void poll_events(void)
                 exit(0);
             }
             s_xr.focused = sc->state == XR_SESSION_STATE_FOCUSED;
+            if (!s_xr.focused) {
+                pthread_mutex_lock(&s_xr.view_lock);
+                s_xr.latest_hand_valid = 0;
+                pthread_mutex_unlock(&s_xr.view_lock);
+            }
         } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             fprintf(stderr, "[openxr] reference space change pending: recentre\n");
             s_xr.recentre = 1;
@@ -602,7 +628,12 @@ int nvkxr_eyes(int k, nvkxr_eye eyes[2], float *scale)
     if (!s_xr.started || k < 0)
         return 0;
     pthread_mutex_lock(&s_xr.view_lock);
-    if (s_xr.latest_valid && !s_xr.fake_views) {
+    if (s_render_epoch_valid) {
+        memcpy(v, s_render_epoch.view, sizeof v);
+        a = s_render_epoch.anchor;
+        gaze_mode = s_render_epoch.gaze_mode;
+        memcpy(gaze, s_render_epoch.gaze, sizeof gaze);
+    } else if (s_xr.latest_valid && !s_xr.fake_views) {
         v[0] = s_xr.latest[0];
         v[1] = s_xr.latest[1];
         a = s_xr.anchor;
@@ -640,7 +671,7 @@ int nvkxr_eyes(int k, nvkxr_eye eyes[2], float *scale)
         memcpy(eyes[e].gaze, gaze[e], sizeof eyes[e].gaze);
         eyes[e].gaze_mode = gaze_mode;
     }
-    *scale = s_xr.world_scale;
+    *scale = s_render_epoch_valid ? s_render_epoch.scale : s_xr.world_scale;
     return 1;
 }
 
@@ -806,11 +837,25 @@ static void create_actions(void)
     s_xr.dpad_left = make_action("dpad_left", XR_ACTION_TYPE_BOOLEAN_INPUT, 0);
     s_xr.dpad_right = make_action("dpad_right", XR_ACTION_TYPE_BOOLEAN_INPUT, 0);
     s_xr.haptic = make_action("rumble", XR_ACTION_TYPE_VIBRATION_OUTPUT, 1);
+    {
+        const char *enable = getenv("RECOMP_XR_HAND_POSE");
+        const char *aim = getenv("RECOMP_BLACK_HAND_AIM");
+        const char *hand = getenv("RECOMP_XR_DOMINANT_HAND");
+        s_xr.dominant_hand = hand && !strcmp(hand, "left") ? 0 : 1;
+        if ((enable && !strcmp(enable, "1")) || (aim && !strcmp(aim, "1"))) {
+            s_xr.hand_aim = make_action("hand_aim", XR_ACTION_TYPE_POSE_INPUT, 1);
+            s_xr.hand_grip = make_action("hand_grip", XR_ACTION_TYPE_POSE_INPUT, 1);
+        }
+    }
     if (s_xr.frame_controller) {
         /* The Frame's gamepad layout, one to one: ABXY all on the right (the
          * profile has no face buttons on the left), D-pad and View on the
          * left, Menu on the right. */
         const Binding frame[] = {
+            { &s_xr.hand_aim, "/user/hand/left/input/aim/pose" },
+            { &s_xr.hand_aim, "/user/hand/right/input/aim/pose" },
+            { &s_xr.hand_grip, "/user/hand/left/input/grip/pose" },
+            { &s_xr.hand_grip, "/user/hand/right/input/grip/pose" },
             { &s_xr.stick_l, "/user/hand/left/input/thumbstick" },
             { &s_xr.stick_r, "/user/hand/right/input/thumbstick" },
             { &s_xr.trigger_l, "/user/hand/left/input/trigger/value" },
@@ -836,6 +881,10 @@ static void create_actions(void)
     }
     {
         const Binding index[] = {
+            { &s_xr.hand_aim, "/user/hand/left/input/aim/pose" },
+            { &s_xr.hand_aim, "/user/hand/right/input/aim/pose" },
+            { &s_xr.hand_grip, "/user/hand/left/input/grip/pose" },
+            { &s_xr.hand_grip, "/user/hand/right/input/grip/pose" },
             { &s_xr.stick_l, "/user/hand/left/input/thumbstick" },
             { &s_xr.stick_r, "/user/hand/right/input/thumbstick" },
             { &s_xr.trigger_l, "/user/hand/left/input/trigger/value" },
@@ -854,6 +903,10 @@ static void create_actions(void)
             { &s_xr.haptic, "/user/hand/right/output/haptic" },
         };
         const Binding touch[] = {
+            { &s_xr.hand_aim, "/user/hand/left/input/aim/pose" },
+            { &s_xr.hand_aim, "/user/hand/right/input/aim/pose" },
+            { &s_xr.hand_grip, "/user/hand/left/input/grip/pose" },
+            { &s_xr.hand_grip, "/user/hand/right/input/grip/pose" },
             { &s_xr.stick_l, "/user/hand/left/input/thumbstick" },
             { &s_xr.stick_r, "/user/hand/right/input/thumbstick" },
             { &s_xr.trigger_l, "/user/hand/left/input/trigger/value" },
@@ -890,6 +943,18 @@ static void create_actions(void)
         xbox_input_get_hook = pad_get;
         xbox_input_set_hook = pad_rumble;
         fprintf(stderr, "[openxr] controls attached: the controllers are pad 1 while focused\n");
+        if (s_xr.hand_aim && s_xr.hand_grip) {
+            int h, p;
+            for (h = 0; h < 2; ++h) for (p = 0; p < 2; ++p) {
+                XrActionSpaceCreateInfo space = { XR_TYPE_ACTION_SPACE_CREATE_INFO };
+                space.action = p ? s_xr.hand_grip : s_xr.hand_aim;
+                space.subactionPath = s_xr.hand[h];
+                space.poseInActionSpace.orientation.w = 1.0f;
+                xr_ok(xrCreateActionSpace(s_xr.session, &space, &s_xr.hand_space[h][p]), "hand action space");
+            }
+            fprintf(stderr, "[vr-hand] pose bridge enabled, dominant=%s; title override opt-in\n",
+                    s_xr.dominant_hand ? "right" : "left");
+        }
         if (s_xr.gaze_action) {
             XrActionSpaceCreateInfo space = { XR_TYPE_ACTION_SPACE_CREATE_INFO };
             space.action = s_xr.gaze_action;
@@ -1457,6 +1522,149 @@ static void perf_frame(XrTime predicted, uint64_t wait_ns)
     }
 }
 
+/* Locate both poses at exactly the eye prediction. Inactive, inferred-only,
+ * fake or unfocused tracking never becomes a valid title hand sample. */
+static int locate_hand(XrTime time, XrPosef pose[2])
+{
+    const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT |
+        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT |
+        XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+    int p, h = s_xr.dominant_hand;
+    if (!s_xr.actions_synced || !s_xr.focused || s_xr.fake_views) return 0;
+    for (p = 0; p < 2; ++p) {
+        XrActionStateGetInfo get = { XR_TYPE_ACTION_STATE_GET_INFO };
+        XrActionStatePose state = { XR_TYPE_ACTION_STATE_POSE };
+        XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+        if (!s_xr.hand_space[h][p]) return 0;
+        get.action = p ? s_xr.hand_grip : s_xr.hand_aim;
+        get.subactionPath = s_xr.hand[h];
+        if (XR_FAILED(xrGetActionStatePose(s_xr.session, &get, &state)) || !state.isActive ||
+            XR_FAILED(xrLocateSpace(s_xr.hand_space[h][p], s_xr.local, time, &loc)) ||
+            (loc.locationFlags & need) != need) return 0;
+        pose[p] = loc.pose;
+    }
+    return 1;
+}
+
+static void publish_hand(const XrPosef pose[2], XrTime time, int valid)
+{
+    Nv2aHandSample *sample = &s_xr.latest_hand;
+    int p;
+    s_xr.latest_hand_valid = 0;
+    sample->predicted_time = (uint64_t)time;
+    if (!valid) return;
+    memset(sample, 0, sizeof *sample);
+    for (p = 0; p < 2; ++p) {
+        const XrQuaternionf a = s_xr.anchor.orientation, q = pose[p].orientation;
+        float ap[3]={s_xr.anchor.position.x,s_xr.anchor.position.y,s_xr.anchor.position.z};
+        float aq[4]={a.x,a.y,a.z,a.w}, pq[4]={q.x,q.y,q.z,q.w};
+        float pp[3]={pose[p].position.x,pose[p].position.y,pose[p].position.z};
+        float *position=p ? sample->grip_pos:sample->aim_pos;
+        float *rotation=p ? sample->grip_quat:sample->aim_quat;
+        if (!nvk_hand_relative(position,rotation,ap,aq,pp,pq)) return;
+    }
+    sample->hand = s_xr.dominant_hand;
+    sample->units_per_metre = s_xr.world_scale;
+    sample->sequence = ++s_xr.hand_sequence;
+    sample->predicted_time = (uint64_t)time;
+    s_xr.latest_hand_valid = 1;
+}
+
+int nvkxr_hand_sample(Nv2aHandSample *sample)
+{
+    int valid;
+    if (!sample) return 0;
+    pthread_mutex_lock(&s_xr.view_lock);
+    valid = s_xr.latest_hand_valid && s_xr.latest_valid && s_xr.anchor_set &&
+        nvkxr_gaze_snapshot_fresh(now_ns(), s_xr.latest_views_ns);
+    if (valid) *sample = s_xr.latest_hand;
+    pthread_mutex_unlock(&s_xr.view_lock);
+    return valid;
+}
+
+/* Deliberately separate from normal tracking and launcher configuration.
+ * Synthetic positions are anchored XR metres; yaw/pitch/roll are degrees.
+ * Real located eyes remain in use, making image/ray comparisons meaningful. */
+static int hand_test_pose(Nv2aHandSample *sample)
+{
+    static int mode = -1;
+    static float p[6];
+    if (mode < 0) {
+        const char *e = getenv("RECOMP_XR_HAND_TEST_POSE");
+        const char *aim = getenv("RECOMP_BLACK_HAND_AIM");
+        char tail;
+        mode = 0;
+        if (e && aim && !strcmp(aim,"1")) {
+            mode = sscanf(e,"%f,%f,%f,%f,%f,%f%c",p,p+1,p+2,p+3,p+4,p+5,&tail)==6 ? 1 : 0;
+            for (int i=0;i<6;++i) if (!isfinite(p[i]) || fabsf(p[i])>(i<3 ? 2.f:180.f)) mode=0;
+            fprintf(stderr,"[vr-hand] SYNTHETIC TEST POSE %s; excluded from tracked/performance acceptance\n",mode ? "enabled":"invalid/rejected");
+        }
+    }
+    if (!mode) return 0;
+    if (!nvk_hand_synthetic(sample,p)) return 0;
+    sample->hand=s_xr.dominant_hand;
+    sample->units_per_metre=s_xr.world_scale;
+    sample->sequence=++s_xr.hand_sequence;
+    sample->predicted_time=s_xr.latest_hand.predicted_time;
+    sample->synthetic=1;
+    return 1;
+}
+
+int nvkxr_hand_epoch_begin(Nv2aHandSample *sample)
+{
+    int valid = 0;
+    pthread_mutex_lock(&s_xr.view_lock);
+    if (s_hand_producer >= 0) {
+        --s_hand_epochs.refs[s_hand_producer];
+        s_hand_producer = -1;
+    }
+    Nv2aHandSample pose;
+    int synthetic = sample ? hand_test_pose(&pose) : 0;
+    if (sample && (s_xr.latest_hand_valid || synthetic) && s_xr.latest_valid && s_xr.anchor_set &&
+        !s_xr.fake_views && nvkxr_gaze_snapshot_fresh(now_ns(), s_xr.latest_views_ns)) {
+        int k = nvk_epoch_begin(&s_hand_epochs, -1);
+        if (k >= 0) {
+            HandEpoch *e = &s_hand_epoch[k];
+            memcpy(e->view, s_xr.latest, sizeof e->view);
+            e->anchor = s_xr.anchor;
+            memcpy(e->gaze, s_xr.latest_gaze, sizeof e->gaze);
+            e->gaze_mode = s_xr.latest_gaze_mode;
+            e->scale = s_xr.world_scale;
+            e->hand = synthetic ? pose : s_xr.latest_hand;
+            *sample = e->hand;
+            s_hand_producer = k;
+            valid = 1;
+        }
+    }
+    pthread_mutex_unlock(&s_xr.view_lock);
+    return valid;
+}
+
+void nvkxr_hand_epoch_tag(uint32_t address)
+{
+    pthread_mutex_lock(&s_xr.view_lock);
+    if (s_hand_producer >= 0 && !nvk_epoch_tag(&s_hand_epochs, s_hand_producer, address))
+        fprintf(stderr, "[vr-hand] invalid flip address %08x (pose tag rejected)\n", address);
+    pthread_mutex_unlock(&s_xr.view_lock);
+}
+
+void nvkxr_hand_epoch_take(uint32_t address)
+{
+    pthread_mutex_lock(&s_xr.view_lock);
+    int k = nvk_epoch_take(&s_hand_epochs, address);
+    s_render_epoch_valid = k >= 0;
+    if (k >= 0) s_render_epoch = s_hand_epoch[k];
+    static uint64_t matched, missing;
+    if (k>=0) ++matched;
+    else if (s_hand_epochs.tags) ++missing;
+    if (k>=0 && (matched==1 || matched%300==0))
+        fprintf(stderr,"[vr-hand-epoch] matched=%llu untagged=%llu seq=%llu predicted=%llu synthetic=%d\n",
+            (unsigned long long)matched,(unsigned long long)missing,
+            (unsigned long long)s_render_epoch.hand.sequence,
+            (unsigned long long)s_render_epoch.hand.predicted_time,s_render_epoch.hand.synthetic);
+    pthread_mutex_unlock(&s_xr.view_lock);
+}
+
 static void frame(void)
 {
     XrFrameWaitInfo wi = { XR_TYPE_FRAME_WAIT_INFO };
@@ -1494,6 +1702,7 @@ static void frame(void)
         s_xr.recentre = 0;
         pthread_mutex_lock(&s_xr.view_lock);
         s_xr.anchor_set = 0;
+        s_xr.latest_hand_valid = 0;
         pthread_mutex_unlock(&s_xr.view_lock);
         s_xr.screen_placed = 0;
     }
@@ -1513,6 +1722,8 @@ static void frame(void)
             && (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT)) {
         float gaze[2][2] = { { 0 } };
         int gaze_mode = gaze_update(fs.predictedDisplayTime, views, gaze);
+        XrPosef hand_pose[2];
+        int hand_valid = locate_hand(fs.predictedDisplayTime, hand_pose);
         located = 1;
         pthread_mutex_lock(&s_xr.view_lock);
         if (!s_xr.anchor_set) {
@@ -1537,6 +1748,11 @@ static void frame(void)
         memcpy(s_xr.latest_gaze, gaze, sizeof gaze);
         s_xr.latest_gaze_mode = gaze_mode;
         s_xr.latest_views_ns = now_ns();
+        publish_hand(hand_pose, fs.predictedDisplayTime, hand_valid);
+        pthread_mutex_unlock(&s_xr.view_lock);
+    } else {
+        pthread_mutex_lock(&s_xr.view_lock);
+        s_xr.latest_hand_valid = 0;
         pthread_mutex_unlock(&s_xr.view_lock);
     }
 

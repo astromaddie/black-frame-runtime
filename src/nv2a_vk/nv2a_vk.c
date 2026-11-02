@@ -53,6 +53,7 @@
  *   RECOMP_XR_TRACE_SPOIL=1          log the first 12 world-frame spoil causes.
  */
 #include "nv2a_vk.h"
+#include "nv2a_vk_hand.h"
 #include "../nv2a_gl/gl_psh.h"
 #include "../nv2a_gl/gl_vsh.h"
 #include "../kernel/nv2a_backend.h"
@@ -86,6 +87,35 @@ static void nvkxr_publish(int k, int st, VkImage f, uint32_t fw, uint32_t fh, co
                           uint32_t ew, uint32_t eh, VkImage hud, uint32_t hw, uint32_t hh)
 { (void)k; (void)st; (void)f; (void)fw; (void)fh; (void)e; (void)ew; (void)eh; (void)hud; (void)hw; (void)hh; }
 #endif
+
+/* The optional title bridge owns no XR handles and is safe in flat builds. */
+int nv2a_vk_hand_sample(Nv2aHandSample *sample)
+{
+#if defined(NV2A_VK_XR)
+    return nvkxr_hand_sample(sample);
+#else
+    (void)sample;
+    return 0;
+#endif
+}
+
+int nv2a_vk_hand_epoch_begin(Nv2aHandSample *sample)
+{
+#if defined(NV2A_VK_XR)
+    return nvkxr_hand_epoch_begin(sample);
+#else
+    (void)sample;
+    return 0;
+#endif
+}
+void nv2a_vk_hand_epoch_tag(uint32_t address)
+{
+#if defined(NV2A_VK_XR)
+    nvkxr_hand_epoch_tag(address);
+#else
+    (void)address;
+#endif
+}
 
 #include <math.h>
 #include <pthread.h>
@@ -237,15 +267,18 @@ typedef struct {
     int             submitted;
     Garbage        *garbage;
     uint32_t        ngarbage, garbage_cap;
-    VkQueryPool     tq;                 /* RECOMP_XR: GPU timestamps (flat, eyes) */
+    VkQueryPool     tq;                 /* RECOMP_XR: frame and replay clock spans */
     int             tq_multiview;       /* queries 1..3: paired scene, then composition */
     int             tq_used;            /* 1: frame start written, 2: eyes too */
+    int             tq_split_used;      /* q4/q5 and q1: complete guest/flat/HUD spans */
 } Frame;
 static float    s_ts_period;            /* ns per timestamp tick */
 static uint32_t s_ts_bits;
 static double   s_gpu_flat_ms, s_gpu_eye_ms[2];
 static uint32_t s_gpu_n, s_gpu_mv_n;
 static double s_gpu_mv_ms[3];
+static uint32_t s_gpu_mv_split_n;
+static double s_gpu_mv_split_ms[3];
 
 static Frame  s_fr[VK_FRAMES];
 static Frame *s_f;             /* the frame being recorded */
@@ -317,13 +350,19 @@ static void frame_begin(void)
     garbage_free(s_f);
     s_f->ring_off = 0;
     if (s_f->tq && s_f->tq_used == 2) {
-        uint64_t t[4];
-        if (vkGetQueryPoolResults(s_dev, s_f->tq, 0, 4, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        uint64_t t[6];
+        if (vkGetQueryPoolResults(s_dev, s_f->tq, 0, 6, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             if (s_f->tq_multiview) {
                 s_gpu_mv_ms[0] += (double)(t[1] - t[0]) * s_ts_period / 1e6;
                 s_gpu_mv_ms[1] += (double)(t[2] - t[1]) * s_ts_period / 1e6;
                 s_gpu_mv_ms[2] += (double)(t[3] - t[2]) * s_ts_period / 1e6;
                 s_gpu_mv_n++;
+                if (s_f->tq_split_used) {
+                    s_gpu_mv_split_ms[0] += (double)(t[4] - t[0]) * s_ts_period / 1e6;
+                    s_gpu_mv_split_ms[1] += (double)(t[5] - t[4]) * s_ts_period / 1e6;
+                    s_gpu_mv_split_ms[2] += (double)(t[1] - t[5]) * s_ts_period / 1e6;
+                    s_gpu_mv_split_n++;
+                }
             } else {
                 s_gpu_flat_ms += (double)(t[1] - t[0]) * s_ts_period / 1e6;
                 s_gpu_eye_ms[0] += (double)(t[2] - t[1]) * s_ts_period / 1e6;
@@ -340,8 +379,9 @@ static void frame_begin(void)
     s_dyn_valid = 0;
     s_f->tq_used = 0;
     s_f->tq_multiview = 0;
+    s_f->tq_split_used = 0;
     if (s_f->tq) {
-        vkCmdResetQueryPool(s_cb, s_f->tq, 0, 4);
+        vkCmdResetQueryPool(s_cb, s_f->tq, 0, 6);
         vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_f->tq, 0);
         s_f->tq_used = 1;
     }
@@ -3003,7 +3043,7 @@ static int ready(void)
         if (s_ts_bits) {
             VkQueryPoolCreateInfo qpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
             qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qpi.queryCount = 4;
+            qpi.queryCount = 6;
             for (i = 0; i < VK_FRAMES; i++)
                 if (vkCreateQueryPool(s_dev, &qpi, NULL, &s_fr[i].tq) != VK_SUCCESS)
                     s_fr[i].tq = VK_NULL_HANDLE;
@@ -6400,9 +6440,13 @@ static void st_xr_flip(VkSurf *P, int race)
 
     if (k < 0 || !P || !s_drew_any)
         return;
+    if (s_f->tq)
+        vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->tq, 4);
     if (!st_img(&s_xs_flat[k], P->pw, P->ph, 0))
         return;
     st_copy_image(P->image, s_xs_flat[k].img, P->pw, P->ph, 0);
+    if (s_f->tq)
+        vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->tq, 5);
     s_xr_pub = k;
     s_xr_pub_stereo = 0;
     if (race && !nvkxr_eyes(k, xe, &scale))
@@ -6454,6 +6498,8 @@ static void st_xr_flip(VkSurf *P, int race)
     if (race) {
         if (s_f->tq)
             vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->tq, 1);
+        if (s_f->tq)
+            s_f->tq_split_used = 1;
         {
             StEye eyes[2];
             int paired;
@@ -6515,9 +6561,14 @@ static void st_xr_publish(void)
 /* Every 300 flips with the headset: how the frames went, and GPU time. */
 static void st_xr_log(void)
 {
+    static uint32_t flush_log_count0[ST_FLUSH_KINDS];
     uint32_t n = s_xr_stereo + s_xr_cinema + s_xr_spoilt;
+    uint32_t ring_flushes, sync_flushes, readback_flushes;
     if (!nvkxr_presenting() || n < 300)
         return;
+    ring_flushes = s_flush_count[ST_FLUSH_RING_FULL] - flush_log_count0[ST_FLUSH_RING_FULL];
+    sync_flushes = s_flush_count[ST_FLUSH_SEMAPHORE_SYNC] - flush_log_count0[ST_FLUSH_SEMAPHORE_SYNC];
+    readback_flushes = s_flush_count[ST_FLUSH_READBACK] - flush_log_count0[ST_FLUSH_READBACK];
     fprintf(stderr, "[vr-gpu] frames: %u stereo, %u cinema, %u spoilt, %u without views; replay CPU %.2f ms"
             " a frame; GPU per stereo frame (%u measured): game %.2f ms, left eye %.2f ms, right eye %.2f ms\n",
             s_xr_stereo, s_xr_cinema, s_xr_spoilt, s_xr_noviews,
@@ -6532,9 +6583,19 @@ static void st_xr_log(void)
                 s_gpu_mv_n ? s_gpu_mv_ms[0] / s_gpu_mv_n : 0.0,
                 s_gpu_mv_n ? s_gpu_mv_ms[1] / s_gpu_mv_n : 0.0,
                 s_gpu_mv_n ? s_gpu_mv_ms[2] / s_gpu_mv_n : 0.0);
+        fprintf(stderr, "[vr-clock-multiview] %u complete paired stereo frames: guest %.2f ms, flat copy %.2f ms, HUD prepass %.2f ms (clock spans, not GPU busy time)\n",
+                s_gpu_mv_split_n,
+                s_gpu_mv_split_n ? s_gpu_mv_split_ms[0] / s_gpu_mv_split_n : 0.0,
+                s_gpu_mv_split_n ? s_gpu_mv_split_ms[1] / s_gpu_mv_split_n : 0.0,
+                s_gpu_mv_split_n ? s_gpu_mv_split_ms[2] / s_gpu_mv_split_n : 0.0);
         s_mv_frames = s_mv_world_draws = s_mv_eye_draws = s_gpu_mv_n = 0;
         memset(s_gpu_mv_ms, 0, sizeof s_gpu_mv_ms);
+        s_gpu_mv_split_n = 0;
+        memset(s_gpu_mv_split_ms, 0, sizeof s_gpu_mv_split_ms);
     }
+    fprintf(stderr, "[vr-flush] %u logged frames: semaphore-sync %u (%.3f/frame), ring-full %u, readback %u\n",
+            n, sync_flushes, (double)sync_flushes / n, ring_flushes, readback_flushes);
+    memcpy(flush_log_count0, s_flush_count, sizeof flush_log_count0);
     s_xr_stereo = s_xr_cinema = s_xr_spoilt = s_xr_noviews = 0;
     s_xr_cpu_ms = 0.0;
     s_gpu_n = 0;
@@ -6845,6 +6906,12 @@ static void vk_flip(void)
 
     if (!ready())
         return;
+#if defined(NV2A_VK_XR)
+    if (!s_overlay_flip) {
+        extern _Thread_local uint32_t nv2a_pb_method_address;
+        nvkxr_hand_epoch_take(nv2a_pb_method_address);
+    }
+#endif
     if (!s_overlay_flip)
         s_guest_flip_ns = hz_now();
     pend_flush();
