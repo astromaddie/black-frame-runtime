@@ -170,12 +170,52 @@ static int starts_viewport_conversion(const uint32_t *t)
     return ilu && src_const(t, 2, 58, 59, NULL);
 }
 
+/* BLACK's HUD uses oPos.xyz = v0.xyz + c[k].xyz, oPos.w = c[k].w.
+ * Recognize the position semantics, not a title/program hash. Reject other
+ * position writes and mutable constants so unknown programs stay inline. */
+static int screen_offset(const uint32_t (*prog)[4], uint32_t slots, uint32_t start)
+{
+    uint32_t pc, seen = 0;
+    int offset = -1;
+    for (pc = start; pc < slots; pc++) {
+        const uint32_t *t = prog[pc];
+        uint32_t mask = f(t, 3, 12, 4), ci = f(t, 1, 13, 8);
+        if ((mask && !f(t, 3, 11, 1)) /* local constant write */
+            || (f(t, 3, 20, 4) == 12 && (f(t, 3, 24, 4)
+                || (!f(t, 1, 21, 4) && f(t, 1, 25, 3) && f(t, 3, 16, 4)))))
+            return -1;
+        if (mask && f(t, 3, 3, 8) == 0) {
+            uint32_t mac = f(t, 1, 21, 4);
+            if (f(t, 3, 2, 1) || f(t, 3, 1, 1) || ci >= 192
+                || (offset >= 0 && offset != (int)ci))
+                return -1;
+            if (mask == 14 && mac == 3 && !(seen & 1)
+                && f(t, 2, 26, 2) == 2 && f(t, 1, 9, 4) == 0
+                && !f(t, 1, 8, 1) && (f(t, 1, 0, 8) & 0xfc) == 0x18
+                && f(t, 3, 28, 2) == 3 && !f(t, 2, 10, 1)
+                && (f(t, 2, 2, 8) & 0xfc) == 0x18)
+                seen |= 1;
+            else if (mask == 1 && mac == 1 && !(seen & 2)
+                && f(t, 2, 26, 2) == 3 && !f(t, 1, 8, 1)
+                && (f(t, 1, 0, 8) & 3) == 3)
+                seen |= 2;
+            else
+                return -1;
+            offset = (int)ci;
+        }
+        if (f(t, 3, 0, 1))
+            return seen == 3 ? offset : -1;
+    }
+    return -1;
+}
+
 void nv2a_gl_vsh_stereo_info(const uint32_t (*prog)[4], uint32_t slots, uint32_t start,
                              Nv2aVshStereo *out)
 {
     uint32_t pc;
     int i;
     out->capture_pc = -1;
+    out->screen_offset = screen_offset(prog, slots, start);
     for (i = 0; i < 4; i++)
         out->rows[i] = -1;
     for (pc = start; pc < slots; pc++) {

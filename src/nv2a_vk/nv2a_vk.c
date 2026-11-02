@@ -2107,7 +2107,7 @@ static VkProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
     if (vkey)
         nv2a_gl_vsh_stereo_info(b->vp_program, b->vp_slots, b->vp_start, &p->st);
     else
-        p->st.capture_pc = p->st.rows[0] = p->st.rows[1] = p->st.rows[2] = p->st.rows[3] = -1;
+        p->st.screen_offset = p->st.capture_pc = p->st.rows[0] = p->st.rows[1] = p->st.rows[2] = p->st.rows[3] = -1;
     if (s_st_probe && vkey)              /* the probe's draw log names programs by vkey: their GLSL file */
         fprintf(stderr, "[stereo] program %08X: vertex shader %016llx.vs (RECOMP_VK_GLSL_DUMP), capture %d,"
                 " rows %d %d %d %d\n", (uint32_t)vkey, (unsigned long long)text_hash(vsrc, GLSLANG_STAGE_VERTEX),
@@ -3442,7 +3442,9 @@ typedef struct {
     VkSurf  *src[4]; uint32_t src_gen[4], src_ident[4];
     float    proj[6];                   /* sx sy ox oy Q Z0 (world draws) */
     float    vp[4];                     /* c[58].xy, c[59].xy */
-    int      cap_pc, rows[4];
+    int      cap_pc, rows[4], screen_offset;
+    uint16_t trace_present, trace_direct;
+    float trace_offset[4];
     uint32_t vkey, prim, vcount, blend, bsrc, bdst, dtest, dwrite, cmask, tex_va[4];
     /* clears */
     VkClearAttachment ca[2]; uint32_t nca; VkRect2D rect; uint32_t mask; float cc[4];
@@ -3623,11 +3625,12 @@ static int st_camera_projection(const float (*c)[4], const int rows[4], float ou
 
 /* A 2D draw's box in NDC (-1..1, y down as on the surface), from its
  * position attribute (v0): through the program's position rows (an
- * orthographic program) or, pretransformed, as surface pixels. 0: unknown. */
-static int st_box(const Nv2aRawBatch *b, const int rows[4], const VkSurf *s, float box[4])
+ * orthographic program) or, pretransformed/pixel-offset, as surface pixels.
+ * Only complete, finite bounds may classify a HUD draw. 0: unknown. */
+static int st_box(const Nv2aRawBatch *b, const int rows[4], int pixel_offset, const VkSurf *s, float box[4])
 {
     uint32_t v, n = b->vertex_count < 4096 ? b->vertex_count : 4096;
-    if (!(b->attr_present & 1) || !n)
+    if (!(b->attr_present & 1) || !n || b->vertex_count > 4096)
         return 0;
     box[0] = box[1] = 1e30f;
     box[2] = box[3] = -1e30f;
@@ -3637,7 +3640,16 @@ static int st_box(const Nv2aRawBatch *b, const int rows[4], const VkSurf *s, flo
             attr_to_float4(b, 0, v, p);
         else
             memcpy(p, b->attrs + (size_t)v * NV2A_RAW_ATTRS * 4, sizeof p);
-        if (b->xform == 2) {
+        if (b->xform == 2 && pixel_offset >= 0) {
+            const float *c = b->vp_consts[pixel_offset];
+            /* Match NV2A_VSH_MAIN's small-w clamp. Pixel coordinates are
+             * already post-divide; BLACK's HUD deliberately supplies w=0. */
+            float w = fabsf(c[3]) < 1e-6f ? 1e-6f : c[3];
+            if (!isfinite(w) || !(w > 0.0f))
+                return 0;
+            x = (p[0] + c[0]) / (float)s->w * 2.0f - 1.0f;
+            y = (p[1] + c[1]) / (float)s->h * 2.0f - 1.0f;
+        } else if (b->xform == 2) {
             const float (*c)[4] = b->vp_consts;
             float cx = c[rows[0]][0] * p[0] + c[rows[0]][1] * p[1] + c[rows[0]][2] * p[2] + c[rows[0]][3] * p[3];
             float cy = c[rows[1]][0] * p[0] + c[rows[1]][1] * p[1] + c[rows[1]][2] * p[2] + c[rows[1]][3] * p[3];
@@ -3650,6 +3662,7 @@ static int st_box(const Nv2aRawBatch *b, const int rows[4], const VkSurf *s, flo
             x = p[0] / (float)s->w * 2.0f - 1.0f;
             y = p[1] / (float)s->h * 2.0f - 1.0f;
         }
+        if (!isfinite(x) || !isfinite(y)) return 0;
         if (x < box[0]) box[0] = x;
         if (y < box[1]) box[1] = y;
         if (x > box[2]) box[2] = x;
@@ -3692,6 +3705,21 @@ static void st_rec_draw(const Nv2aRawBatch *b, VkSurf *s, VkDepthBuf *d, const V
     }
     e->vkey = (uint32_t)p->vkey;
     e->cap_pc = p->st.capture_pc;
+    e->screen_offset = p->st.screen_offset;
+    /* Only read the extra raw-batch diagnostic fields when requested. */
+    {
+        static int trace = -1;
+        if (trace < 0) {
+            const char *value = getenv("RECOMP_XR_HUD_TRACE");
+            trace = value && *value == '1';
+        }
+        if (trace) {
+            e->trace_present = b->attr_present;
+            e->trace_direct = b->attr_direct;
+            if (b->vp_consts)
+                memcpy(e->trace_offset, b->vp_consts[191], sizeof e->trace_offset);
+        }
+    }
     memcpy(e->rows, p->st.rows, sizeof e->rows);
     e->prim = b->prim;
     e->vcount = b->vertex_count;
@@ -3706,8 +3734,10 @@ static void st_rec_draw(const Nv2aRawBatch *b, VkSurf *s, VkDepthBuf *d, const V
     if ((b->xform == 2 && e->cap_pc >= 0 && e->rows[0] >= 0 && e->rows[1] >= 0 && e->rows[3] >= 0
          && b->vp_consts && b->vp_consts[e->rows[3]][0] == 0.0f && b->vp_consts[e->rows[3]][1] == 0.0f
          && b->vp_consts[e->rows[3]][2] == 0.0f)
+        || (b->xform == 2 && b->vp_consts && e->screen_offset >= 0)
         || b->xform == 0)
-        st_box(b, e->rows, s, e->box);          /* 2D: its extent (fades cover it all) */
+        if (!st_box(b, e->rows, e->screen_offset, s, e->box))
+            memset(e->box, 0, sizeof e->box);          /* 2D: its extent (fades cover it all) */
     if (b->xform == 2 && e->cap_pc >= 0) {
         int got = -1;
         if (e->rows[0] >= 0 && e->rows[1] >= 0 && e->rows[2] >= 0 && e->rows[3] >= 0)
@@ -6107,16 +6137,17 @@ static void st_camera(VkSurf *P, int log)
  * FlatOut 2's HUD is the 2D draws into the presented surface after its last
  * composite (the last draw that reads the surface itself or another
  * picture-sized target: the bloom composite). 2D: orthographic position rows
- * or pretransformed. A draw whose box covers the whole screen (a fade, a
+ * or pretransformed, including BLACK's pixel-space offset program. A draw whose box covers the whole screen (a fade, a
  * flash) stays in the eyes. The HUD is drawn once over black and once over
  * white and solved for alpha (Burnout 3's: a = 1 - mean(W - B), colour B,
  * premultiplied), for a panel of its own. */
-static uint32_t s_hud_n, s_hud_fades;
+static uint32_t s_hud_n, s_hud_fades, s_hud_comp;
 
 static void st_hud_mark(VkSurf *P)
 {
     uint32_t i, k, comp = UINT32_MAX;
     s_hud_n = s_hud_fades = 0;
+    s_hud_comp = UINT32_MAX;
     for (i = 0; i < s_st_n; i++) {
         const StEv *e = &s_st_ev[i];
         if (e->s != P || e->kind != ST_EV_DRAW)
@@ -6127,6 +6158,7 @@ static void st_hud_mark(VkSurf *P)
             if (e->src[k] && e->src[k] != P && e->src[k]->w >= P->w / 8)
                 comp = i;
     }
+    s_hud_comp = comp;
     if (comp == UINT32_MAX)
         return;
     for (i = comp + 1; i < s_st_n; i++) {
@@ -6134,7 +6166,8 @@ static void st_hud_mark(VkSurf *P)
         int flat2d, known, full;
         if (e->s != P || e->kind != ST_EV_DRAW || e->world)
             continue;
-        flat2d = e->xform == 0 || (e->xform == 2 && e->cap_pc >= 0 && e->rows[3] >= 0);
+        flat2d = e->xform == 0 || (e->xform == 2
+            && ((e->cap_pc >= 0 && e->rows[3] >= 0) || e->screen_offset >= 0));
         known = e->box[0] != 0.0f || e->box[1] != 0.0f || e->box[2] != 0.0f || e->box[3] != 0.0f;
         full = known && e->box[0] <= -0.97f && e->box[1] <= -0.97f && e->box[2] >= 0.97f && e->box[3] >= 0.97f;
         if (flat2d && known && !full) {
@@ -6382,8 +6415,38 @@ static void st_xr_flip(VkSurf *P, int race)
     }
     s_xr_pub_hud = 0;
     if (race && nvkxr_hud_panel()) {
+        static int last_panel = -1;
+        static int trace = -1;
+        static unsigned trace_frames;
+        if (trace < 0) {
+            const char *value = getenv("RECOMP_XR_HUD_TRACE");
+            trace = value && *value == '1';
+        }
         st_hud_mark(P);
         s_xr_pub_hud = st_hud(P, &s_xs_hud[k]);
+        if (trace && last_panel != s_xr_pub_hud) {
+            fprintf(stderr, "[vr-hud] actual route=%s marked=%u full-screen-kept=%u composite=%d events=%u\n",
+                    s_xr_pub_hud ? "panel" : "inline-fallback", s_hud_n, s_hud_fades,
+                    s_hud_comp == UINT32_MAX ? -1 : (int)s_hud_comp, s_st_n);
+            last_panel = s_xr_pub_hud;
+        }
+        if (trace && trace_frames < 1) {
+            unsigned shown = 0;
+            trace_frames++;
+            for (uint32_t j = 0; j < s_st_n && shown < 80; j++) {
+                const StEv *ev = &s_st_ev[j];
+                if (ev->s != P || ev->kind != ST_EV_DRAW || ev->world) continue;
+                fprintf(stderr, "[vr-hud-draw] frame=%u ev=%u xform=%u cap=%d rows=%d,%d,%d,%d box=%.3f,%.3f,%.3f,%.3f self=%u src=%u,%u,%u,%u marked=%u prog=%08X blend=%u %X/%X z=%u/%u pixel-offset=%d attrs=%X/%X vertices=%u c191=%.6g,%.6g,%.6g,%.6g\n",
+                    s_frame, j, ev->xform, ev->cap_pc, ev->rows[0], ev->rows[1], ev->rows[2], ev->rows[3],
+                    ev->box[0], ev->box[1], ev->box[2], ev->box[3], ev->self,
+                    ev->src[0] ? ev->src[0]->w : 0, ev->src[1] ? ev->src[1]->w : 0,
+                    ev->src[2] ? ev->src[2]->w : 0, ev->src[3] ? ev->src[3]->w : 0,
+                    ev->hud, ev->vkey, ev->blend, ev->bsrc, ev->bdst, ev->dtest, ev->dwrite,
+                    ev->screen_offset, ev->trace_present, ev->trace_direct, ev->vcount,
+                    ev->trace_offset[0], ev->trace_offset[1], ev->trace_offset[2], ev->trace_offset[3]);
+                shown++;
+            }
+        }
         if (!s_xr_pub_hud)
             for (e = 0; e < (int)s_st_n; e++)
                 s_st_ev[e].hud = 0;         /* no panel: the HUD stays in the eyes */
