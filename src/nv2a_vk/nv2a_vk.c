@@ -46,6 +46,8 @@
  *                                    next to RECOMP_GL_DUMP's frames ("Stereo
  *                                    probe" below; _EVERY, _FROM, _IPD, _BIG,
  *                                    _YAW, _SCALE, _DRAWLOG). Instancing off.
+ *   RECOMP_XR_FOVEATION=1           fixed-center native eye density map (default off;
+ *                                    unsupported devices retain full-quality eyes)
  *   RECOMP_XR_TRACE_SPOIL=1          log the first 12 world-frame spoil causes.
  */
 #include "nv2a_vk.h"
@@ -138,6 +140,21 @@ static VkDeviceSize     s_ubo_align = 256;
 static uint32_t         s_ubo_range = 16384;
 static VkFormat         s_depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
 static int              s_have_bc, s_have_depth_clamp;
+/* Immutable renderer-owned map: the XR thread only receives finished eyes.
+ * Non-subsampled attachments preserve the existing copies, resolves and FXAA. */
+static int s_fdm_enabled;
+static VkExtent2D s_fdm_texel;
+typedef struct {
+    VkImage image;
+    VkImageView view;
+    VkDeviceMemory mem;
+    uint32_t width, height;
+    float center[2];
+    int attempted;
+} FdmMap;
+static FdmMap s_fdm[2];
+static VkImageView s_fdm_view;           /* current replay's immutable map */
+static int s_st_fdm_active;
 
 static PFN_vkCmdPushDescriptorSetKHR  p_push_desc;
 static PFN_vkCmdSetVertexInputEXT     p_vertex_input;
@@ -2051,6 +2068,7 @@ typedef struct {
     int      prog;
     uint32_t blend, bsrc, bdst, beq, cmask, depth, topo;
     uint32_t samples;          /* 0/1 single-sampled; 2, 4: the headset's MSAA eyes */
+    uint32_t fdm;              /* dynamic rendering has a density map attachment */
 } PipeKey;
 
 typedef struct {
@@ -2130,7 +2148,7 @@ static uint32_t s_pipes_unsaved;
 
 static void pipe_rec_append(const PipeKey *k)
 {
-    if (k->samples > 1)
+    if (k->samples > 1 || k->fdm)
         return;                         /* records describe the frame's own pipelines */
     char path[256];
     PipeRec rec;
@@ -2221,6 +2239,8 @@ static VkPipeline pipe_get(const PipeKey *k)
         rci.stencilAttachmentFormat = s_depth_fmt;
     }
     ci.pNext = &rci;
+    if (k->fdm)
+        ci.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_BIT_EXT;
     ci.stageCount = 2;
     ci.pStages = st;
     ci.pVertexInputState = &vi;
@@ -2446,6 +2466,8 @@ static int ready(void)
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT feds =
         { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
     VkPhysicalDeviceFeatures have;
+    VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdm =
+        { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT };
     const char *dext[4];
     uint32_t ndext = 0;
     const char *layers[1];
@@ -2648,22 +2670,73 @@ static int ready(void)
         dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     dext[ndext++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
     dext[ndext++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+    /* Opt in only after checking the extension, features and actual map format.
+     * No forced injection layer or OpenXR swapchain profile is involved. */
+    {
+        const char *e = getenv("RECOMP_XR_FOVEATION");
+        if (nvkxr_wanted() && e && !strcmp(e, "1")) {
+            uint32_t ne = 0, j;
+            int ext = 0;
+            VkExtensionProperties *ep = NULL;
+            if (vkEnumerateDeviceExtensionProperties(s_pd, NULL, &ne, NULL) == VK_SUCCESS && ne)
+                ep = calloc(ne, sizeof *ep);
+            if (ep && vkEnumerateDeviceExtensionProperties(s_pd, NULL, &ne, ep) == VK_SUCCESS)
+                for (j = 0; j < ne; j++)
+                    if (!strcmp(ep[j].extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME))
+                        ext = 1;
+            free(ep);
+            if (ext) {
+                VkPhysicalDeviceFeatures2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+                VkPhysicalDeviceProperties2 p = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+                VkPhysicalDeviceFragmentDensityMapPropertiesEXT props =
+                    { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT };
+                VkFormatProperties fp;
+                q.pNext = &fdm;
+                p.pNext = &props;
+                vkGetPhysicalDeviceFeatures2(s_pd, &q);
+                vkGetPhysicalDeviceProperties2(s_pd, &p);
+                vkGetPhysicalDeviceFormatProperties(s_pd, VK_FORMAT_R32G32_SFLOAT, &fp);
+                s_fdm_texel = props.minFragmentDensityTexelSize;
+                s_fdm_enabled = fdm.fragmentDensityMap && fdm.fragmentDensityMapNonSubsampledImages
+                    && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_DENSITY_MAP_BIT_EXT)
+                    && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
+                    && s_fdm_texel.width && s_fdm_texel.height;
+                if (s_fdm_enabled) {
+                    fdm.fragmentDensityMapDynamic = VK_FALSE;
+                    fvi.pNext = &fdm;
+                    dext[ndext++] = VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME;
+                }
+            }
+            fprintf(stderr, "[vr-foveation] %s (native fixed map, non-subsampled R32G32)\n",
+                    s_fdm_enabled ? "supported" : "unsupported; full-quality fallback");
+        }
+    }
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = ndext;
     dci.ppEnabledExtensionNames = dext;
     (void)feds;
+    for (;;) {
+        VkResult result;
 #if defined(NV2A_VK_XR)
-    if (nvkxr_wanted()) {
-        if (nvkxr_create_device(s_pd, &dci, &s_dev) != VK_SUCCESS) {
-            LOGE("xrCreateVulkanDeviceKHR failed (needs push descriptors, dynamic vertex input, Vulkan 1.3)\n");
-            return 0;
-        }
-    } else
+        if (nvkxr_wanted())
+            result = nvkxr_create_device(s_pd, &dci, &s_dev);
+        else
 #endif
-    if (vkCreateDevice(s_pd, &dci, NULL, &s_dev) != VK_SUCCESS) {
-        LOGE("vkCreateDevice failed (needs push descriptors, dynamic vertex input, Vulkan 1.3)\n");
+            result = vkCreateDevice(s_pd, &dci, NULL, &s_dev);
+        if (result == VK_SUCCESS)
+            break;
+        if (s_fdm_enabled) {
+            /* An advertised optional feature must not prevent the baseline
+             * renderer from starting (for example through a runtime layer). */
+            s_fdm_enabled = 0;
+            fvi.pNext = NULL;
+            dci.enabledExtensionCount = --ndext;
+            fprintf(stderr, "[vr-foveation] device rejected density map (%d); full-quality fallback\n", result);
+            continue;
+        }
+        LOGE("Vulkan device creation failed (%d; needs push descriptors, dynamic vertex input, Vulkan 1.3)\n", result);
         return 0;
     }
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
@@ -4766,12 +4839,14 @@ typedef struct {
     const char *name;
     int identity; float ex_m; float yaw;     /* the probe's fixed eyes */
     int xr; nvkxr_eye xe; float scale;       /* an OpenXR eye (or the probe's at eye size) */
+    int fdm_eye;                             /* renderer-owned left/right density map */
     int z_h;                                 /* the probe's XLz/XRz: h from z for every draw */
 } StEye;
 #define ST_VARIANTS 8
 static StImg    s_st_col[ST_VARIANTS], s_st_dep[2], s_st_snap;
 static uint32_t s_st_dep_ident[2];
 static VkImageView s_st_pass_c, s_st_pass_d;
+static int s_st_pass_fdm;
 static float    s_st_ipd = 0.064f, s_st_big = 0.64f, s_st_yaw = 10.0f, s_st_scale = 1.0f;
 static uint32_t s_st_every, s_st_from, s_st_drawlog = 2;
 static uint64_t s_st_frames, s_st_spoilt;
@@ -4861,14 +4936,166 @@ static int st_img_s(StImg *im, uint32_t w, uint32_t h, int kind, uint32_t sample
     return 1;
 }
 
+/* Static maps must be ready before recording the first rendering command
+ * (fragmentDensityMapDynamic is false on Frame). Upload on a separate command
+ * buffer and wait for its fence once, without submitting/resetting the guest's
+ * recorded frame, ring, or deferred resources. The map then stays immutable. */
+static int fdm_prepare(uint32_t w, uint32_t h, const StEye *eye)
+{
+    FdmMap *map = &s_fdm[eye->fdm_eye != 0];
+    const float *tan = eye->xe.tan;
+    float cx, cy;
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkImageMemoryBarrier bar = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    VkBufferImageCopy copy = { 0 };
+    VkMemoryRequirements rq;
+    VkBuffer staging = VK_NULL_HANDLE;
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb;
+    VkFence fence = VK_NULL_HANDLE;
+    float *pixels;
+    uint32_t mw, mh, x, y, full = 0, middle = 0, outer = 0;
+    int ok = 0;
+    VkResult result;
+
+    if (!s_fdm_enabled)
+        return 0;
+    if (!(tan[0] < 0 && tan[1] > 0 && tan[2] > 0 && tan[3] < 0))
+        return 0;
+    cx = -tan[0] / (tan[1] - tan[0]);
+    cy = tan[2] / (tan[2] - tan[3]); /* stored rows run top to bottom */
+    if (map->attempted) {
+        /* Runtime FOVs vary slightly between frames. A forward center within
+         * half a density texel uses the same quantized map. Larger changes or
+         * a new extent fall back; never rewrite an in-flight immutable map. */
+        if (!map->view || map->width != w || map->height != h
+            || fabsf(map->center[0] - cx) > 0.5f * s_fdm_texel.width / w
+            || fabsf(map->center[1] - cy) > 0.5f * s_fdm_texel.height / h)
+            return 0;
+        s_fdm_view = map->view;
+        return 1;
+    }
+    map->attempted = 1;
+    mw = (w + s_fdm_texel.width - 1) / s_fdm_texel.width;
+    mh = (h + s_fdm_texel.height - 1) / s_fdm_texel.height;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R32G32_SFLOAT;
+    ici.extent = (VkExtent3D){ mw, mh, 1 };
+    ici.mipLevels = ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (vkCreateImage(s_dev, &ici, NULL, &map->image) != VK_SUCCESS) goto done;
+    vkGetImageMemoryRequirements(s_dev, map->image, &rq);
+    map->mem = alloc_mem(rq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!map->mem || vkBindImageMemory(s_dev, map->image, map->mem, 0) != VK_SUCCESS) goto done;
+    vi.image = map->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ici.format;
+    vi.subresourceRange = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    if (vkCreateImageView(s_dev, &vi, NULL, &map->view) != VK_SUCCESS) goto done;
+    bci.size = (VkDeviceSize)mw * mh * 2 * sizeof(float);
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (vkCreateBuffer(s_dev, &bci, NULL, &staging) != VK_SUCCESS) goto done;
+    vkGetBufferMemoryRequirements(s_dev, staging, &rq);
+    staging_mem = alloc_mem(rq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!staging_mem || vkBindBufferMemory(s_dev, staging, staging_mem, 0) != VK_SUCCESS) goto done;
+    if (vkMapMemory(s_dev, staging_mem, 0, bci.size, 0, (void **)&pixels) != VK_SUCCESS) goto done;
+    for (y = 0; y < mh; y++) {
+        for (x = 0; x < mw; x++) {
+            /* Radius is relative to half the eye width/height. Keep a generous
+             * central disc full density, then 2x2 and 4x4 requested fragments.
+             * The driver may choose finer fragments; the eye stays full size. */
+            float dx = 2.0f * (((float)x + 0.5f) / mw - cx);
+            float dy = 2.0f * (((float)y + 0.5f) / mh - cy);
+            float r2 = dx * dx + dy * dy;
+            float density;
+            if (r2 <= 0.55f * 0.55f) density = 1.0f, full++;
+            else if (r2 <= 0.90f * 0.90f) density = 0.5f, middle++;
+            else density = 0.25f, outer++;
+            pixels[2 * (y * mw + x)] = pixels[2 * (y * mw + x) + 1] = density;
+        }
+    }
+    vkUnmapMemory(s_dev, staging_mem);
+    pci.queueFamilyIndex = s_qfam;
+    pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    if (vkCreateCommandPool(s_dev, &pci, NULL, &pool) != VK_SUCCESS) goto done;
+    cai.commandPool = pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(s_dev, &cai, &cb) != VK_SUCCESS) goto done;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) goto done;
+    bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.image = map->image;
+    bar.subresourceRange = vi.subresourceRange;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &bar);
+    copy.imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.imageExtent = ici.extent;
+    vkCmdCopyBufferToImage(cb, staging, map->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
+    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT,
+                         0, 0, NULL, 0, NULL, 1, &bar);
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) goto done;
+    if (vkCreateFence(s_dev, &fci, NULL, &fence) != VK_SUCCESS) goto done;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    nv2a_vk_queue_lock();
+    result = vkQueueSubmit(s_queue, 1, &si, fence);
+    nv2a_vk_queue_unlock();
+    if (result != VK_SUCCESS || vkWaitForFences(s_dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) goto done;
+    map->width = w;
+    map->height = h;
+    map->center[0] = cx;
+    map->center[1] = cy;
+    s_fdm_view = map->view;
+    ok = 1;
+    fprintf(stderr, "[vr-foveation] active: eye %d, fixed forward center %.4f,%.4f, eye %ux%u, map %ux%u R32G32;"
+            " texels full=%u half=%u quarter=%u; radii 0.55/0.90\n", eye->fdm_eye, cx, cy, w, h, mw, mh, full, middle, outer);
+done:
+    if (fence) vkDestroyFence(s_dev, fence, NULL);
+    if (pool) vkDestroyCommandPool(s_dev, pool, NULL);
+    if (staging) vkDestroyBuffer(s_dev, staging, NULL);
+    if (staging_mem) vkFreeMemory(s_dev, staging_mem, NULL);
+    if (!ok) {
+        if (map->view) vkDestroyImageView(s_dev, map->view, NULL);
+        if (map->image) vkDestroyImage(s_dev, map->image, NULL);
+        if (map->mem) vkFreeMemory(s_dev, map->mem, NULL);
+        map->view = VK_NULL_HANDLE;
+        map->image = VK_NULL_HANDLE;
+        map->mem = VK_NULL_HANDLE;
+        s_fdm_enabled = 0;
+        fprintf(stderr, "[vr-foveation] map initialization failed; full-quality fallback\n");
+    }
+    return ok;
+}
+
 static void st_begin(StImg *c, StImg *d)
 {
     VkRenderingAttachmentInfo ca = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
     VkRenderingAttachmentInfo da = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+    VkRenderingFragmentDensityMapAttachmentInfoEXT fdm =
+        { VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT };
     VkImageView dv = d ? d->view : VK_NULL_HANDLE;
 
-    if (s_in_render && !s_rt && s_st_pass_c == c->view && s_st_pass_d == dv)
+    if (s_in_render && !s_rt && s_st_pass_c == c->view && s_st_pass_d == dv
+        && s_st_pass_fdm == s_st_fdm_active)
         return;
     end_rendering();
     barrier_all();
@@ -4891,10 +5118,16 @@ static void st_begin(StImg *c, StImg *d)
         ri.pDepthAttachment = &da;
         ri.pStencilAttachment = &da;
     }
+    if (s_st_fdm_active) {
+        fdm.imageView = s_fdm_view;
+        fdm.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+        ri.pNext = &fdm;
+    }
     p_begin_rendering(s_cb, &ri);
     s_in_render = 1;
     s_rt = NULL;
     s_rt_depth = NULL;
+    s_st_pass_fdm = s_st_fdm_active;
     s_st_pass_c = c->view;
     s_st_pass_d = dv;
     set_viewport(c->pw, c->ph);
@@ -5113,6 +5346,7 @@ static void st_replay(VkSurf *P, StImg *out, const StEye *eye, StStats *st, int 
     uint32_t i, k, ns = eye && eye->xr && mode != ST_HUD && s_st_msaa > 1 ? s_st_msaa : 1;
     StImg *col = out;
     StStart *t;
+    int foveated;
     memset(st, 0, sizeof *st);
     if (ns > 1) {
         if (st_img_s(&s_st_msc, out->pw, out->ph, 0, ns))
@@ -5120,6 +5354,9 @@ static void st_replay(VkSurf *P, StImg *out, const StEye *eye, StStats *st, int 
         else
             ns = 1;
     }
+    foveated = eye && eye->xr && mode != ST_HUD
+        && fdm_prepare(out->pw, out->ph, eye);
+    s_st_fdm_active = 0;
     s_st_cur_samples = ns;
     s_st_dep_ident[0] = s_st_dep_ident[1] = 0;
     s_st_depth_nostart = mode == ST_HUD;
@@ -5141,6 +5378,10 @@ static void st_replay(VkSurf *P, StImg *out, const StEye *eye, StStats *st, int 
             continue;
         if ((mode == ST_NOHUD && e->hud) || (mode == ST_HUD && !e->hud))
             continue;
+        /* Only perspective world draws use coarse fragments. Screen-space
+         * composition, text/HUD and clears keep their full-rate pipelines. */
+        s_st_fdm_active = foveated && e->kind == ST_EV_DRAW && e->world && !e->hud
+            && e->vp[0] > 0.0f && e->vp[1] < 0.0f;
         if (e->d && !(dep = st_eye_depth(e, col, st))) {
             st->skipped++;
             continue;
@@ -5192,15 +5433,28 @@ static void st_replay(VkSurf *P, StImg *out, const StEye *eye, StStats *st, int 
                         img[k].imageView = s_st_snap.view;
                 st->self++;
             }
-            st_begin(col, dep);
-            if (ns > 1) {
-                PipeKey mk = e->key;
-                VkPipeline mp;
-                mk.samples = ns;
-                if (!(mp = pipe_get(&mk))) { st->skipped++; continue; }
-                vkCmdBindPipeline(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, mp);
-            } else {
-                vkCmdBindPipeline(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, e->pipe);
+            {
+                VkPipeline draw_pipe = e->pipe;
+                if (ns > 1 || s_st_fdm_active) {
+                    PipeKey mk = e->key;
+                    mk.samples = ns;
+                    mk.fdm = s_st_fdm_active;
+                    draw_pipe = pipe_get(&mk);
+                    if (!draw_pipe && s_st_fdm_active) {
+                        /* Optional foveation must not drop geometry. Keep the
+                         * current sample count, but stop using density maps
+                         * for this and subsequent draws/frames. */
+                        s_st_fdm_active = foveated = s_fdm_enabled = 0;
+                        mk.fdm = 0;
+                        draw_pipe = ns > 1 ? pipe_get(&mk) : e->pipe;
+                        fprintf(stderr, "[vr-foveation] pipeline failed; full-quality fallback\n");
+                    }
+                    if (!draw_pipe) { st->skipped++; continue; }
+                }
+                /* Choose the attachment only after pipeline selection; a
+                 * fallback must use the full-rate rendering scope as well. */
+                st_begin(col, dep);
+                vkCmdBindPipeline(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipe);
             }
             s_dyn_valid = 0;
             dyn_apply(&e->dyn);
@@ -5245,6 +5499,7 @@ static void st_replay(VkSurf *P, StImg *out, const StEye *eye, StStats *st, int 
     if (col != out)
         st_resolve(col, out->img);
     s_st_cur_samples = 1;
+    s_st_fdm_active = 0;
 }
 
 /* The inventory of the recorded frame, by target. */
@@ -5675,6 +5930,7 @@ static void st_xr_flip(VkSurf *P, int race)
             StStats st;
             memset(&ey, 0, sizeof ey);
             ey.xr = 1;
+            ey.fdm_eye = e;
             ey.xe = xe[e];
             ey.scale = scale;
             if (s_st_fxaa && s_st_msaa <= 1 && st_img(&s_xs_raw, w, h, 0)) {
