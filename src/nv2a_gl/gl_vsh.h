@@ -27,6 +27,9 @@ extern int nv2a_shader_depth_clamp;
  * Set once, before the first shader. */
 extern int nv2a_shader_stereo;
 #define NV2A_EYE_PUSH_BYTES 80
+#define NV2A_MULTIVIEW_PUSH_BYTES 128
+const char *nv2a_gl_vsh_multiview_prelude(void);
+const char *nv2a_gl_vsh_multiview_main(void);
 
 /* What the stereo probe needs to know about a vertex program.
  * capture_pc: the first instruction of the program's conversion of its

@@ -46,6 +46,7 @@
  *                                    next to RECOMP_GL_DUMP's frames ("Stereo
  *                                    probe" below; _EVERY, _FROM, _IPD, _BIG,
  *                                    _YAW, _SCALE, _DRAWLOG). Instancing off.
+ *   RECOMP_XR_MULTIVIEW=1           two-layer world replay (default off; single-sample)
  *   RECOMP_XR_FOVEATION=1           fixed-center native eye density map (default off;
  *                                    unsupported devices retain full-quality eyes)
  *   RECOMP_XR_TRACE_SPOIL=1          log the first 12 world-frame spoil causes.
@@ -155,6 +156,8 @@ typedef struct {
 static FdmMap s_fdm[2];
 static VkImageView s_fdm_view;           /* current replay's immutable map */
 static int s_st_fdm_active;
+static int s_mv_enabled;
+static uint32_t s_st_view_mask;
 
 static PFN_vkCmdPushDescriptorSetKHR  p_push_desc;
 static PFN_vkCmdSetVertexInputEXT     p_vertex_input;
@@ -228,12 +231,14 @@ typedef struct {
     Garbage        *garbage;
     uint32_t        ngarbage, garbage_cap;
     VkQueryPool     tq;                 /* RECOMP_XR: GPU timestamps (flat, eyes) */
+    int             tq_multiview;       /* queries 1..3: paired scene, then composition */
     int             tq_used;            /* 1: frame start written, 2: eyes too */
 } Frame;
 static float    s_ts_period;            /* ns per timestamp tick */
 static uint32_t s_ts_bits;
 static double   s_gpu_flat_ms, s_gpu_eye_ms[2];
-static uint32_t s_gpu_n;
+static uint32_t s_gpu_n, s_gpu_mv_n;
+static double s_gpu_mv_ms[3];
 
 static Frame  s_fr[VK_FRAMES];
 static Frame *s_f;             /* the frame being recorded */
@@ -307,10 +312,17 @@ static void frame_begin(void)
     if (s_f->tq && s_f->tq_used == 2) {
         uint64_t t[4];
         if (vkGetQueryPoolResults(s_dev, s_f->tq, 0, 4, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            s_gpu_flat_ms += (double)(t[1] - t[0]) * s_ts_period / 1e6;
-            s_gpu_eye_ms[0] += (double)(t[2] - t[1]) * s_ts_period / 1e6;
-            s_gpu_eye_ms[1] += (double)(t[3] - t[2]) * s_ts_period / 1e6;
-            s_gpu_n++;
+            if (s_f->tq_multiview) {
+                s_gpu_mv_ms[0] += (double)(t[1] - t[0]) * s_ts_period / 1e6;
+                s_gpu_mv_ms[1] += (double)(t[2] - t[1]) * s_ts_period / 1e6;
+                s_gpu_mv_ms[2] += (double)(t[3] - t[2]) * s_ts_period / 1e6;
+                s_gpu_mv_n++;
+            } else {
+                s_gpu_flat_ms += (double)(t[1] - t[0]) * s_ts_period / 1e6;
+                s_gpu_eye_ms[0] += (double)(t[2] - t[1]) * s_ts_period / 1e6;
+                s_gpu_eye_ms[1] += (double)(t[3] - t[2]) * s_ts_period / 1e6;
+                s_gpu_n++;
+            }
         }
     }
     vkResetCommandPool(s_dev, s_f->pool, 0);
@@ -320,6 +332,7 @@ static void frame_begin(void)
     s_cb_gen++;
     s_dyn_valid = 0;
     s_f->tq_used = 0;
+    s_f->tq_multiview = 0;
     if (s_f->tq) {
         vkCmdResetQueryPool(s_cb, s_f->tq, 0, 4);
         vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_f->tq, 0);
@@ -599,7 +612,8 @@ static int make_image_ml(uint32_t w, uint32_t h, uint32_t layers, uint32_t level
         return 0;
     }
     vi.image = *img;
-    vi.viewType = layers == 6 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
+    vi.viewType = layers == 6 ? VK_IMAGE_VIEW_TYPE_CUBE
+                : layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
     vi.subresourceRange.aspectMask = aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT;
     vi.subresourceRange.levelCount = levels;
@@ -1568,13 +1582,13 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
 /* ── Shaders and pipelines ────────────────────────────────────────── */
 
 static VkDescriptorSetLayout s_dsl;
-static VkPipelineLayout      s_layout;
+static VkPipelineLayout      s_layout, s_mv_layout;
 static VkPipelineCache       s_pcache;
 
 typedef struct {
     uint64_t   vkey;
     Nv2aPshKey pkey;
-    VkShaderModule vs, fs;
+    VkShaderModule vs, fs, vs_mv;
     uint32_t   used;
     uint32_t   hash;
     int        next;
@@ -2016,6 +2030,7 @@ static VkProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
         pipes_forget_prog((int)(p - s_prog));
         vkDestroyShaderModule(s_dev, p->vs, NULL);
         vkDestroyShaderModule(s_dev, p->fs, NULL);
+        if (p->vs_mv) vkDestroyShaderModule(s_dev, p->vs_mv, NULL);
         s_prog_live--;
     }
     memset(p, 0, sizeof *p);
@@ -2041,6 +2056,20 @@ static VkProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
         if (p->fs) vkDestroyShaderModule(s_dev, p->fs, NULL);
         memset(p, 0, sizeof *p);
         return NULL;
+    }
+    if (s_mv_enabled && vkey) {
+        n = (size_t)snprintf(vsrc, sizeof vsrc, "%s", nv2a_gl_vsh_multiview_prelude());
+        i = nv2a_gl_vsh_program(b->vp_program, b->vp_slots, b->vp_start, vsrc + n, sizeof vsrc - n);
+        if (i >= 0) {
+            n += (size_t)i;
+            snprintf(vsrc + n, sizeof vsrc - n, "%s", nv2a_gl_vsh_multiview_main());
+            if (cmpm) prog_cmp_glsl(vsrc, sizeof vsrc, cmpm);
+            p->vs_mv = compile(GLSLANG_STAGE_VERTEX, vsrc);
+        }
+        if (!p->vs_mv) {
+            s_mv_enabled = 0;
+            fprintf(stderr, "[vr-multiview] shader failed; multipass fallback\n");
+        }
     }
     s_prog_live++;
     if ((++s_prog_made % 100) == 0)
@@ -2069,6 +2098,7 @@ typedef struct {
     uint32_t blend, bsrc, bdst, beq, cmask, depth, topo;
     uint32_t samples;          /* 0/1 single-sampled; 2, 4: the headset's MSAA eyes */
     uint32_t fdm;              /* dynamic rendering has a density map attachment */
+    uint32_t mv;               /* 0 ordinary; 1 multiview, 2 multiview h1 mode */
 } PipeKey;
 
 typedef struct {
@@ -2148,7 +2178,7 @@ static uint32_t s_pipes_unsaved;
 
 static void pipe_rec_append(const PipeKey *k)
 {
-    if (k->samples > 1 || k->fdm)
+    if (k->samples > 1 || k->fdm || k->mv)
         return;                         /* records describe the frame's own pipelines */
     char path[256];
     PipeRec rec;
@@ -2197,6 +2227,11 @@ static VkPipeline pipe_get(const PipeKey *k)
     };
     VkPipeline pipe = VK_NULL_HANDLE;
     VkProg *p = &s_prog[k->prog];
+    VkBool32 h1 = k->mv == 2;
+    VkSpecializationMapEntry sm = { 0, 0, sizeof h1 };
+    VkSpecializationInfo spec = { 1, &sm, sizeof h1, &h1 };
+    if (k->mv && !p->vs_mv)
+        return VK_NULL_HANDLE;
 
     for (i = 0; i < sizeof *k / 4; i++)
         h = (h ^ w[i]) * 16777619u;
@@ -2208,7 +2243,8 @@ static VkPipeline pipe_get(const PipeKey *k)
     memset(st, 0, sizeof st);
     st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    st[0].module = p->vs;
+    st[0].module = k->mv ? p->vs_mv : p->vs;
+    if (k->mv) st[0].pSpecializationInfo = &spec;
     st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     st[1].module = p->fs;
@@ -2232,6 +2268,7 @@ static VkPipeline pipe_get(const PipeKey *k)
     cb.pAttachments = &ba;
     dy.dynamicStateCount = (uint32_t)(sizeof dyn / sizeof dyn[0]);
     dy.pDynamicStates = dyn;
+    rci.viewMask = k->mv ? 3 : 0;
     rci.colorAttachmentCount = 1;
     rci.pColorAttachmentFormats = &cfmt;
     if (k->depth) {
@@ -2251,7 +2288,7 @@ static VkPipeline pipe_get(const PipeKey *k)
     ci.pDepthStencilState = &ds;
     ci.pColorBlendState = &cb;
     ci.pDynamicState = &dy;
-    ci.layout = s_layout;
+    ci.layout = k->mv ? s_mv_layout : s_layout;
     VT("vkCreateGraphicsPipelines prog %d blend %u cmask %X depth %u topo %u\n", k->prog, k->blend,
        k->cmask, k->depth, k->topo);
     if (vkCreateGraphicsPipelines(s_dev, s_pcache, 1, &ci, NULL, &pipe) != VK_SUCCESS) {
@@ -2468,6 +2505,7 @@ static int ready(void)
     VkPhysicalDeviceFeatures have;
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdm =
         { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT };
+    VkPhysicalDeviceMultiviewFeatures mv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
     const char *dext[4];
     uint32_t ndext = 0;
     const char *layers[1];
@@ -2670,11 +2708,32 @@ static int ready(void)
         dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     dext[ndext++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
     dext[ndext++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+    {
+        const char *e = getenv("RECOMP_XR_MULTIVIEW");
+        if (nvkxr_wanted() && e && !strcmp(e, "1")) {
+            VkPhysicalDeviceFeatures2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+            VkPhysicalDeviceMultiviewProperties mp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES };
+            VkPhysicalDeviceProperties2 p = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+            q.pNext = &mv;
+            p.pNext = &mp;
+            vkGetPhysicalDeviceFeatures2(s_pd, &q);
+            vkGetPhysicalDeviceProperties2(s_pd, &p);
+            s_mv_enabled = mv.multiview && mp.maxMultiviewViewCount >= 2
+                && pp.limits.maxPushConstantsSize >= NV2A_MULTIVIEW_PUSH_BYTES;
+            if (s_mv_enabled) {
+                mv.multiviewGeometryShader = mv.multiviewTessellationShader = VK_FALSE;
+                fvi.pNext = &mv;
+            }
+            fprintf(stderr, "[vr-multiview] %s; views=%u push constants=%u (needs 128)\n",
+                    s_mv_enabled ? "supported" : "unsupported; multipass fallback",
+                    mp.maxMultiviewViewCount, pp.limits.maxPushConstantsSize);
+        }
+    }
     /* Opt in only after checking the extension, features and actual map format.
      * No forced injection layer or OpenXR swapchain profile is involved. */
     {
         const char *e = getenv("RECOMP_XR_FOVEATION");
-        if (nvkxr_wanted() && e && !strcmp(e, "1")) {
+        if (nvkxr_wanted() && e && !strcmp(e, "1") && !s_mv_enabled) {
             uint32_t ne = 0, j;
             int ext = 0;
             VkExtensionProperties *ep = NULL;
@@ -2711,6 +2770,8 @@ static int ready(void)
                     s_fdm_enabled ? "supported" : "unsupported; full-quality fallback");
         }
     }
+    if (s_mv_enabled && getenv("RECOMP_XR_FOVEATION") && !strcmp(getenv("RECOMP_XR_FOVEATION"), "1"))
+        fprintf(stderr, "[vr-multiview] native foveation disabled for this multiview prototype\n");
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -2734,6 +2795,12 @@ static int ready(void)
             fvi.pNext = NULL;
             dci.enabledExtensionCount = --ndext;
             fprintf(stderr, "[vr-foveation] device rejected density map (%d); full-quality fallback\n", result);
+            continue;
+        }
+        if (s_mv_enabled) {
+            s_mv_enabled = 0;
+            fvi.pNext = NULL;
+            fprintf(stderr, "[vr-multiview] device rejected multiview (%d); multipass fallback\n", result);
             continue;
         }
         LOGE("Vulkan device creation failed (%d; needs push descriptors, dynamic vertex input, Vulkan 1.3)\n", result);
@@ -2794,6 +2861,15 @@ static int ready(void)
         }
         if (vkCreatePipelineLayout(s_dev, &pli, NULL, &s_layout) != VK_SUCCESS)
             return 0;
+        if (s_mv_enabled) {
+            VkPushConstantRange eyes = { VK_SHADER_STAGE_VERTEX_BIT, 0, NV2A_MULTIVIEW_PUSH_BYTES };
+            pli.pushConstantRangeCount = 1;
+            pli.pPushConstantRanges = &eyes;
+            if (vkCreatePipelineLayout(s_dev, &pli, NULL, &s_mv_layout) != VK_SUCCESS) {
+                s_mv_enabled = 0;
+                fprintf(stderr, "[vr-multiview] layout failed; multipass fallback\n");
+            }
+        }
         {
             char path[256];
             size_t n = 0;
@@ -3370,7 +3446,8 @@ static StStart *st_start_find(uint32_t ident, int depth)
     return NULL;
 }
 
-static void st_copy_image(VkImage src, VkImage dst, uint32_t w, uint32_t h, int depth)
+static void st_copy_image_layer(VkImage src, uint32_t src_layer, VkImage dst, uint32_t dst_layer,
+                                uint32_t w, uint32_t h, int depth)
 {
     VkImageCopy cp[2];
     uint32_t n = 1;
@@ -3380,6 +3457,8 @@ static void st_copy_image(VkImage src, VkImage dst, uint32_t w, uint32_t h, int 
     cp[0].srcSubresource.aspectMask = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     cp[0].srcSubresource.layerCount = 1;
     cp[0].dstSubresource = cp[0].srcSubresource;
+    cp[0].srcSubresource.baseArrayLayer = src_layer;
+    cp[0].dstSubresource.baseArrayLayer = dst_layer;
     cp[0].extent.width = w;
     cp[0].extent.height = h;
     cp[0].extent.depth = 1;
@@ -3390,6 +3469,11 @@ static void st_copy_image(VkImage src, VkImage dst, uint32_t w, uint32_t h, int 
     }
     vkCmdCopyImage(s_cb, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, n, cp);
     barrier_all();
+}
+
+static void st_copy_image(VkImage src, VkImage dst, uint32_t w, uint32_t h, int depth)
+{
+    st_copy_image_layer(src, 0, dst, 0, w, h, depth);
 }
 
 static void st_start_take(uint32_t va, uint32_t ident, VkImage src, uint32_t pw, uint32_t ph, int depth)
@@ -4847,6 +4931,7 @@ static StImg    s_st_col[ST_VARIANTS], s_st_dep[2], s_st_snap;
 static uint32_t s_st_dep_ident[2];
 static VkImageView s_st_pass_c, s_st_pass_d;
 static int s_st_pass_fdm;
+static uint32_t s_st_pass_view_mask;
 static float    s_st_ipd = 0.064f, s_st_big = 0.64f, s_st_yaw = 10.0f, s_st_scale = 1.0f;
 static uint32_t s_st_every, s_st_from, s_st_drawlog = 2;
 static uint64_t s_st_frames, s_st_spoilt;
@@ -4934,6 +5019,79 @@ static int st_img_s(StImg *im, uint32_t w, uint32_t h, int kind, uint32_t sample
     }
     im->pw = w; im->ph = h; im->samples = samples;
     return 1;
+}
+
+/* A private two-layer replay target. Only all owns the image/memory; each
+ * eye owns its 2D view. Finals remain the existing independent XR slot images. */
+typedef struct { StImg all, eye[2]; } StPair;
+static StPair s_mv_color, s_mv_depth[2];
+static uint32_t s_mv_frames, s_mv_world_draws, s_mv_eye_draws;
+static int s_mv_announced;
+
+static void st_pair_discard(StPair *p)
+{
+    uint32_t e;
+    for (e = 0; e < 2; e++)
+        if (p->eye[e].view)
+            garbage_add(VK_NULL_HANDLE, p->eye[e].view, VK_NULL_HANDLE);
+    if (p->all.img)
+        garbage_add(p->all.img, p->all.view, p->all.mem);
+    memset(p, 0, sizeof *p);
+}
+
+static int st_pair_image(StPair *p, uint32_t w, uint32_t h, int depth)
+{
+    uint32_t e;
+    VkFormat fmt = depth ? s_depth_fmt : VK_FORMAT_B8G8R8A8_UNORM;
+    VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+                                      : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    VkImageFormatProperties props;
+    if (p->all.img && p->all.pw == w && p->all.ph == h)
+        return 1;
+    if (vkGetPhysicalDeviceImageFormatProperties(s_pd, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                 usage, 0, &props) != VK_SUCCESS || props.maxArrayLayers < 2)
+        return 0;
+    st_pair_discard(p);
+    if (!make_image_ml(w, h, 2, 1, fmt, usage, aspect, &p->all.img, &p->all.view, &p->all.mem))
+        return 0;
+    p->all.pw = w; p->all.ph = h; p->all.samples = 1;
+    for (e = 0; e < 2; e++) {
+        VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        vi.image = p->all.img;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = fmt;
+        vi.subresourceRange = (VkImageSubresourceRange){ aspect, 0, 1, e, 1 };
+        p->eye[e] = p->all;
+        p->eye[e].mem = VK_NULL_HANDLE;
+        p->eye[e].view = VK_NULL_HANDLE;
+        if (vkCreateImageView(s_dev, &vi, NULL, &p->eye[e].view) != VK_SUCCESS) {
+            st_pair_discard(p);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void st_pair_start(StPair *p, StStart *t, int depth)
+{
+    if (t && t->pw == p->all.pw && t->ph == p->all.ph) {
+        uint32_t e;
+        for (e = 0; e < 2; e++)
+            st_copy_image_layer(t->img, 0, p->all.img, e, p->all.pw, p->all.ph, depth);
+    } else if (depth) {
+        VkClearDepthStencilValue z = { 1.0f, 0 };
+        VkImageSubresourceRange rg = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 2 };
+        end_rendering();
+        barrier_all();
+        vkCmdClearDepthStencilImage(s_cb, p->all.img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
+        barrier_all();
+    } else {
+        clear_image_color(p->all.img, 0, 0, 0, 1);
+        barrier_all();
+    }
 }
 
 /* Static maps must be ready before recording the first rendering command
@@ -5095,7 +5253,7 @@ static void st_begin(StImg *c, StImg *d)
     VkImageView dv = d ? d->view : VK_NULL_HANDLE;
 
     if (s_in_render && !s_rt && s_st_pass_c == c->view && s_st_pass_d == dv
-        && s_st_pass_fdm == s_st_fdm_active)
+        && s_st_pass_fdm == s_st_fdm_active && s_st_pass_view_mask == s_st_view_mask)
         return;
     end_rendering();
     barrier_all();
@@ -5103,6 +5261,7 @@ static void st_begin(StImg *c, StImg *d)
     ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ri.viewMask = s_st_view_mask;
     ri.renderArea.extent.width = c->pw;
     ri.renderArea.extent.height = c->ph;
     ri.layerCount = 1;
@@ -5127,6 +5286,7 @@ static void st_begin(StImg *c, StImg *d)
     s_in_render = 1;
     s_rt = NULL;
     s_rt_depth = NULL;
+    s_st_pass_view_mask = s_st_view_mask;
     s_st_pass_fdm = s_st_fdm_active;
     s_st_pass_c = c->view;
     s_st_pass_d = dv;
@@ -5338,12 +5498,114 @@ static void st_resolve(const StImg *src, VkImage dst)
     barrier_all();
 }
 
+/* All texture, geometry and dynamic-state binding remains shared with the
+ * ordinary replay. mv_pipe selects the two-matrix world-only shader; layer
+ * identifies the source slice for an ordinary eye's self-read snapshot. */
+static int st_draw_event(const StEv *e, VkSurf *P, StImg *col, StImg *dep,
+                         const StEye *eye, StStats *st, uint32_t ns, uint32_t layer,
+                         VkPipeline mv_pipe, int *foveated)
+{
+    uint32_t k;
+    VkDescriptorImageInfo img[4];
+    VkWriteDescriptorSet wr[7];
+    VkBuffer bufs[NV2A_RAW_ATTRS];
+    float pc[NV2A_MULTIVIEW_PUSH_BYTES / 4];
+    VkPipelineLayout layout = mv_pipe ? s_mv_layout : s_layout;
+    if (!e->inst) {
+        st->skipped++;
+        return 0;
+    }
+    memcpy(img, e->img, sizeof img);
+    for (k = 0; k < 4; k++)
+        if (e->src[k] && !(e->self & (1u << k))
+            && (e->src[k]->ident != e->src_ident[k] || e->src[k]->gen != e->src_gen[k])) {
+            st->stale++;
+            break;
+        }
+    if (e->self) {
+        if (!st_img(&s_st_snap, col->pw, col->ph, 2)) { st->skipped++; return 0; }
+        if (ns > 1)
+            st_resolve(col, s_st_snap.img);  /* the post pass reads the resolved picture */
+        else
+            st_copy_image_layer(col->img, layer, s_st_snap.img, 0, col->pw, col->ph, 0);
+        for (k = 0; k < 4; k++)
+            if (e->self & (1u << k))
+                img[k].imageView = s_st_snap.view;
+        st->self++;
+    }
+    {
+        VkPipeline draw_pipe = mv_pipe ? mv_pipe : e->pipe;
+        if (!mv_pipe && (ns > 1 || s_st_fdm_active)) {
+            PipeKey mk = e->key;
+            mk.samples = ns;
+            mk.fdm = s_st_fdm_active;
+            draw_pipe = pipe_get(&mk);
+            if (!draw_pipe && s_st_fdm_active) {
+                /* Optional foveation must not drop geometry. Keep the
+                 * current sample count, but stop using density maps
+                 * for this and subsequent draws/frames. */
+                s_st_fdm_active = *foveated = s_fdm_enabled = 0;
+                mk.fdm = 0;
+                draw_pipe = ns > 1 ? pipe_get(&mk) : e->pipe;
+                fprintf(stderr, "[vr-foveation] pipeline failed; full-quality fallback\n");
+            }
+            if (!draw_pipe) { st->skipped++; return 0; }
+        }
+        /* Choose the attachment only after pipeline selection; a
+         * fallback must use the full-rate rendering scope as well. */
+        st_begin(col, dep);
+        vkCmdBindPipeline(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipe);
+    }
+    s_dyn_valid = 0;
+    dyn_apply(&e->dyn);
+    s_sc_cur = st_rect(&e->sc, P, col);
+    vkCmdSetScissor(s_cb, 0, 1, &s_sc_cur);
+    p_vertex_input(s_cb, NV2A_RAW_ATTRS, e->bind, NV2A_RAW_ATTRS, e->attr);
+    for (k = 0; k < NV2A_RAW_ATTRS; k++)
+        bufs[k] = s_f->ring;
+    vkCmdBindVertexBuffers(s_cb, 0, NV2A_RAW_ATTRS / 2, bufs, e->voff);
+    vkCmdBindVertexBuffers(s_cb, NV2A_RAW_ATTRS / 2, NV2A_RAW_ATTRS - NV2A_RAW_ATTRS / 2,
+                           bufs + NV2A_RAW_ATTRS / 2, e->voff + NV2A_RAW_ATTRS / 2);
+    vkCmdBindIndexBuffer(s_cb, s_f->ring, e->ioff, e->itype);
+    memset(wr, 0, sizeof wr);
+    for (k = 0; k < 7; k++) {
+        wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[k].dstBinding = k;
+        wr[k].descriptorCount = 1;
+        if (k < 2 || k == 6) {
+            wr[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            wr[k].pBufferInfo = &e->ub[k == 6 ? 2 : k];
+        } else {
+            wr[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr[k].pImageInfo = &img[k - 2];
+        }
+    }
+    p_push_desc(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 7, wr);
+    memset(pc, 0, sizeof pc);
+    if (e->world && (!eye->xr || (e->vp[0] > 0.0f && e->vp[1] < 0.0f))) {
+        int h1 = e->world == 2 && s_st_h1 && !eye->identity && !eye->z_h;
+        st_eye_matrix(eye, e->proj, e->vp[0] < 0.0f ? -1.0f : 1.0f, h1, pc);
+        if (mv_pipe)
+            st_eye_matrix(eye + 1, e->proj, e->vp[0] < 0.0f ? -1.0f : 1.0f, h1, pc + 16);
+        else {
+            pc[16] = 1.0f;
+            pc[17] = h1 ? 1.0f : 0.0f;
+        }
+        if (e->world == 2) st->borrowed++; else st->world++;
+    }
+    vkCmdPushConstants(s_cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                       mv_pipe ? NV2A_MULTIVIEW_PUSH_BYTES : NV2A_EYE_PUSH_BYTES, pc);
+    vkCmdDrawIndexed(s_cb, e->n, e->inst, 0, 0, 0);
+    st->draws++;
+    return 1;
+}
+
 /* mode: ST_ALL every event; ST_NOHUD without the HUD (st_hud_mark); ST_HUD
  * only the HUD's draws, over `init` (a colour), depth cleared. */
 enum { ST_ALL, ST_NOHUD, ST_HUD };
 static void st_replay(VkSurf *P, StImg *out, const StEye *eye, StStats *st, int mode, const float *init)
 {
-    uint32_t i, k, ns = eye && eye->xr && mode != ST_HUD && s_st_msaa > 1 ? s_st_msaa : 1;
+    uint32_t i, ns = eye && eye->xr && mode != ST_HUD && s_st_msaa > 1 ? s_st_msaa : 1;
     StImg *col = out;
     StStart *t;
     int foveated;
@@ -5407,91 +5669,7 @@ static void st_replay(VkSurf *P, StImg *out, const StEye *eye, StStats *st, int 
             vkCmdDraw(s_cb, 3, 1, 0, 0);
             st->clears++;
         } else {
-            VkDescriptorImageInfo img[4];
-            VkWriteDescriptorSet wr[7];
-            VkBuffer bufs[NV2A_RAW_ATTRS];
-            float pc[NV2A_EYE_PUSH_BYTES / 4];
-            if (!e->inst) {
-                st->skipped++;
-                continue;
-            }
-            memcpy(img, e->img, sizeof img);
-            for (k = 0; k < 4; k++)
-                if (e->src[k] && !(e->self & (1u << k))
-                    && (e->src[k]->ident != e->src_ident[k] || e->src[k]->gen != e->src_gen[k])) {
-                    st->stale++;
-                    break;
-                }
-            if (e->self) {
-                if (!st_img(&s_st_snap, col->pw, col->ph, 2)) { st->skipped++; continue; }
-                if (ns > 1)
-                    st_resolve(col, s_st_snap.img);  /* the post pass reads the resolved picture */
-                else
-                    st_copy_image(col->img, s_st_snap.img, col->pw, col->ph, 0);
-                for (k = 0; k < 4; k++)
-                    if (e->self & (1u << k))
-                        img[k].imageView = s_st_snap.view;
-                st->self++;
-            }
-            {
-                VkPipeline draw_pipe = e->pipe;
-                if (ns > 1 || s_st_fdm_active) {
-                    PipeKey mk = e->key;
-                    mk.samples = ns;
-                    mk.fdm = s_st_fdm_active;
-                    draw_pipe = pipe_get(&mk);
-                    if (!draw_pipe && s_st_fdm_active) {
-                        /* Optional foveation must not drop geometry. Keep the
-                         * current sample count, but stop using density maps
-                         * for this and subsequent draws/frames. */
-                        s_st_fdm_active = foveated = s_fdm_enabled = 0;
-                        mk.fdm = 0;
-                        draw_pipe = ns > 1 ? pipe_get(&mk) : e->pipe;
-                        fprintf(stderr, "[vr-foveation] pipeline failed; full-quality fallback\n");
-                    }
-                    if (!draw_pipe) { st->skipped++; continue; }
-                }
-                /* Choose the attachment only after pipeline selection; a
-                 * fallback must use the full-rate rendering scope as well. */
-                st_begin(col, dep);
-                vkCmdBindPipeline(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipe);
-            }
-            s_dyn_valid = 0;
-            dyn_apply(&e->dyn);
-            s_sc_cur = st_rect(&e->sc, P, col);
-            vkCmdSetScissor(s_cb, 0, 1, &s_sc_cur);
-            p_vertex_input(s_cb, NV2A_RAW_ATTRS, e->bind, NV2A_RAW_ATTRS, e->attr);
-            for (k = 0; k < NV2A_RAW_ATTRS; k++)
-                bufs[k] = s_f->ring;
-            vkCmdBindVertexBuffers(s_cb, 0, NV2A_RAW_ATTRS / 2, bufs, e->voff);
-            vkCmdBindVertexBuffers(s_cb, NV2A_RAW_ATTRS / 2, NV2A_RAW_ATTRS - NV2A_RAW_ATTRS / 2,
-                                   bufs + NV2A_RAW_ATTRS / 2, e->voff + NV2A_RAW_ATTRS / 2);
-            vkCmdBindIndexBuffer(s_cb, s_f->ring, e->ioff, e->itype);
-            memset(wr, 0, sizeof wr);
-            for (k = 0; k < 7; k++) {
-                wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                wr[k].dstBinding = k;
-                wr[k].descriptorCount = 1;
-                if (k < 2 || k == 6) {
-                    wr[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-                    wr[k].pBufferInfo = &e->ub[k == 6 ? 2 : k];
-                } else {
-                    wr[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    wr[k].pImageInfo = &img[k - 2];
-                }
-            }
-            p_push_desc(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 7, wr);
-            memset(pc, 0, sizeof pc);
-            if (e->world && (!eye->xr || (e->vp[0] > 0.0f && e->vp[1] < 0.0f))) {
-                int h1 = e->world == 2 && s_st_h1 && !eye->identity && !eye->z_h;
-                st_eye_matrix(eye, e->proj, e->vp[0] < 0.0f ? -1.0f : 1.0f, h1, pc);
-                pc[16] = 1.0f;
-                pc[17] = h1 ? 1.0f : 0.0f;
-                if (e->world == 2) st->borrowed++; else st->world++;
-            }
-            vkCmdPushConstants(s_cb, s_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, NV2A_EYE_PUSH_BYTES, pc);
-            vkCmdDrawIndexed(s_cb, e->n, e->inst, 0, 0, 0);
-            st->draws++;
+            st_draw_event(e, P, col, dep, eye, st, ns, 0, VK_NULL_HANDLE, &foveated);
         }
     }
     end_rendering();
@@ -5500,6 +5678,144 @@ static void st_replay(VkSurf *P, StImg *out, const StEye *eye, StStats *st, int 
         st_resolve(col, out->img);
     s_st_cur_samples = 1;
     s_st_fdm_active = 0;
+}
+
+static int st_mv_world(const StEv *e)
+{
+    return e->kind == ST_EV_DRAW && e->inst && e->world && !e->hud && !e->self
+        && e->vp[0] > 0.0f && e->vp[1] < 0.0f;
+}
+
+static VkPipeline st_mv_pipeline(const StEv *e)
+{
+    PipeKey k = e->key;
+    k.samples = 1;
+    k.fdm = 0;
+    k.mv = e->world == 2 && s_st_h1 ? 2 : 1;
+    return pipe_get(&k);
+}
+
+static StPair *st_pair_depth(const StEv *e, uint32_t w, uint32_t h, uint32_t ident[2])
+{
+    uint32_t j;
+    if (!e->d) return NULL;
+    for (j = 0; j < 2 && ident[j] && ident[j] != e->d_ident; j++) { }
+    if (j == 2) return NULL;
+    if (!ident[j]) {
+        if (!st_pair_image(&s_mv_depth[j], w, h, 1)) return NULL;
+        st_pair_start(&s_mv_depth[j], st_start_find(e->d_ident, 1), 1);
+        ident[j] = e->d_ident;
+    }
+    return &s_mv_depth[j];
+}
+
+/* One event traversal, preserving order in both eyes. Perspective world
+ * draws run once with viewMask=3. Self-reads and screen-space draws retain
+ * their ordinary shaders and per-eye 2D views, so no sampler changes occur. */
+static int st_replay_pair(VkSurf *P, uint32_t w, uint32_t h, const StEye eyes[2], int mode)
+{
+    uint32_t i, j, layer, depth_ident[2] = { 0, 0 };
+    uint32_t worlds = 0, eye_draws = 0;
+    StStats st = { 0 };
+    int foveated = 0;
+    if (!s_mv_enabled)
+        return 0;
+    if (s_st_msaa > 1) {
+        s_mv_enabled = 0;
+        fprintf(stderr, "[vr-multiview] MSAA uses multipass fallback\n");
+        return 0;
+    }
+    /* Resolve optional pipelines before producing any eye contents. On
+     * failure the caller replays the unchanged recorded frame normally. */
+    for (i = 0; i < s_st_n; i++) {
+        const StEv *e = &s_st_ev[i];
+        if (e->s == P && e->s_ident == P->ident && st_mv_world(e) && !st_mv_pipeline(e))
+            goto fail;
+    }
+    if (!st_pair_image(&s_mv_color, w, h, 0))
+        goto fail;
+    s_st_fdm_active = 0;
+    s_st_view_mask = 0;
+    st_pair_start(&s_mv_color, st_start_find(P->ident, 0), 0);
+    for (i = 0; i < s_st_n; ) {
+        const StEv *e = &s_st_ev[i];
+        StPair *dep;
+        uint32_t end;
+        if (e->s != P || e->s_ident != P->ident || (mode == ST_NOHUD && e->hud)) {
+            i++;
+            continue;
+        }
+        if (st_mv_world(e)) {
+            VkPipeline pipe = st_mv_pipeline(e);
+            dep = st_pair_depth(e, w, h, depth_ident);
+            if (!pipe || (e->d && !dep)) goto fail;
+            s_st_view_mask = 3;
+            if (!st_draw_event(e, P, &s_mv_color.all, dep ? &dep->all : NULL,
+                               eyes, &st, 1, 0, pipe, &foveated)) goto fail;
+            worlds++;
+            i++;
+            continue;
+        }
+        /* Replay a contiguous non-world run per eye, not alternating views
+         * after each HUD draw. Each eye sees the original event order without
+         * adding a render-pass boundary for every text/screen-space primitive. */
+        for (end = i + 1; end < s_st_n; end++) {
+            const StEv *next = &s_st_ev[end];
+            if (next->s == P && next->s_ident == P->ident && st_mv_world(next)) break;
+        }
+        s_st_view_mask = 0;
+        for (layer = 0; layer < 2; layer++) {
+            for (j = i; j < end; j++) {
+                StImg *col = &s_mv_color.eye[layer], *d;
+                e = &s_st_ev[j];
+                if (e->s != P || e->s_ident != P->ident || (mode == ST_NOHUD && e->hud)) continue;
+                dep = st_pair_depth(e, w, h, depth_ident);
+                if (e->d && !dep) goto fail;
+                d = dep ? &dep->eye[layer] : NULL;
+                if (e->kind == ST_EV_CLEAR) {
+                    VkClearRect cr = { 0 };
+                    cr.rect = st_rect(&e->rect, P, col);
+                    cr.layerCount = 1;
+                    st_begin(col, d);
+                    vkCmdClearAttachments(s_cb, e->nca, e->ca, 1, &cr);
+                } else if (e->kind == ST_EV_MCLEAR) {
+                    VkPipeline pipe = clear_pipe_ms(e->mask, e->d != NULL, 1);
+                    VkRect2D sr = st_rect(&e->rect, P, col);
+                    if (!pipe) goto fail;
+                    st_begin(col, d);
+                    vkCmdBindPipeline(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                    vkCmdSetScissor(s_cb, 0, 1, &sr);
+                    vkCmdPushConstants(s_cb, s_clr_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, e->cc);
+                    vkCmdDraw(s_cb, 3, 1, 0, 0);
+                } else if (e->inst) {
+                    if (!st_draw_event(e, P, col, d, eyes + layer, &st, 1, layer,
+                                       VK_NULL_HANDLE, &foveated)) goto fail;
+                    eye_draws++;
+                }
+            }
+        }
+        i = end;
+    }
+    end_rendering();
+    barrier_all();
+    s_st_view_mask = 0;
+    if (!s_mv_announced) {
+        s_mv_announced = 1;
+        fprintf(stderr, "[vr-multiview] active: %ux%u x2 layers; %u paired world draws, %u single-eye draws\n",
+                w, h, worlds, eye_draws);
+    }
+    s_mv_frames++;
+    s_mv_world_draws += worlds;
+    s_mv_eye_draws += eye_draws;
+    return 1;
+fail:
+    end_rendering();
+    barrier_all();
+    s_st_view_mask = 0;
+    s_st_fdm_active = 0;
+    s_mv_enabled = 0;
+    fprintf(stderr, "[vr-multiview] replay resources/pipeline failed; multipass fallback\n");
+    return 0;
 }
 
 /* The inventory of the recorded frame, by target. */
@@ -5925,23 +6241,35 @@ static void st_xr_flip(VkSurf *P, int race)
     if (race) {
         if (s_f->tq)
             vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->tq, 1);
-        for (e = 0; e < 2; e++) {
-            StEye ey;
-            StStats st;
-            memset(&ey, 0, sizeof ey);
-            ey.xr = 1;
-            ey.fdm_eye = e;
-            ey.xe = xe[e];
-            ey.scale = scale;
-            if (s_st_fxaa && s_st_msaa <= 1 && st_img(&s_xs_raw, w, h, 0)) {
-                st_replay(P, &s_xs_raw, &ey, &st, s_xr_pub_hud ? ST_NOHUD : ST_ALL, NULL);
-                if (!st_fxaa(&s_xs_raw, &s_xs_eye[k][e]))
-                    st_copy_image(s_xs_raw.img, s_xs_eye[k][e].img, w, h, 0);
-            } else {
-                st_replay(P, &s_xs_eye[k][e], &ey, &st, s_xr_pub_hud ? ST_NOHUD : ST_ALL, NULL);
+        {
+            StEye eyes[2];
+            int paired;
+            memset(eyes, 0, sizeof eyes);
+            for (e = 0; e < 2; e++) {
+                eyes[e].xr = 1;
+                eyes[e].fdm_eye = e;
+                eyes[e].xe = xe[e];
+                eyes[e].scale = scale;
             }
-            if (s_f->tq)
-                vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->tq, 2 + e);
+            paired = st_replay_pair(P, w, h, eyes, s_xr_pub_hud ? ST_NOHUD : ST_ALL);
+            s_f->tq_multiview = paired;
+            if (paired && s_f->tq)
+                vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->tq, 2);
+            for (e = 0; e < 2; e++) {
+                StStats st;
+                if (paired) {
+                    if (!s_st_fxaa || !st_fxaa(&s_mv_color.eye[e], &s_xs_eye[k][e]))
+                        st_copy_image_layer(s_mv_color.all.img, e, s_xs_eye[k][e].img, 0, w, h, 0);
+                } else if (s_st_fxaa && s_st_msaa <= 1 && st_img(&s_xs_raw, w, h, 0)) {
+                    st_replay(P, &s_xs_raw, &eyes[e], &st, s_xr_pub_hud ? ST_NOHUD : ST_ALL, NULL);
+                    if (!st_fxaa(&s_xs_raw, &s_xs_eye[k][e]))
+                        st_copy_image(s_xs_raw.img, s_xs_eye[k][e].img, w, h, 0);
+                } else {
+                    st_replay(P, &s_xs_eye[k][e], &eyes[e], &st, s_xr_pub_hud ? ST_NOHUD : ST_ALL, NULL);
+                }
+                if (s_f->tq && (!paired || e == 1))
+                    vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->tq, paired ? 3 : 2 + e);
+            }
         }
         if (s_f->tq)
             s_f->tq_used = 2;
@@ -5983,6 +6311,17 @@ static void st_xr_log(void)
             s_xr_cpu_ms / (double)(s_xr_stereo + s_xr_cinema ? s_xr_stereo + s_xr_cinema : 1), s_gpu_n,
             s_gpu_n ? s_gpu_flat_ms / s_gpu_n : 0.0, s_gpu_n ? s_gpu_eye_ms[0] / s_gpu_n : 0.0,
             s_gpu_n ? s_gpu_eye_ms[1] / s_gpu_n : 0.0);
+    if (s_mv_frames || s_gpu_mv_n) {
+        fprintf(stderr, "[vr-gpu-multiview] %u paired frames, world submissions %.1f, single-eye submissions %.1f;"
+                " GPU (%u measured): game %.2f ms, paired replay %.2f ms, both-eye composition %.2f ms\n",
+                s_mv_frames, s_mv_frames ? (double)s_mv_world_draws / s_mv_frames : 0.0,
+                s_mv_frames ? (double)s_mv_eye_draws / s_mv_frames : 0.0, s_gpu_mv_n,
+                s_gpu_mv_n ? s_gpu_mv_ms[0] / s_gpu_mv_n : 0.0,
+                s_gpu_mv_n ? s_gpu_mv_ms[1] / s_gpu_mv_n : 0.0,
+                s_gpu_mv_n ? s_gpu_mv_ms[2] / s_gpu_mv_n : 0.0);
+        s_mv_frames = s_mv_world_draws = s_mv_eye_draws = s_gpu_mv_n = 0;
+        memset(s_gpu_mv_ms, 0, sizeof s_gpu_mv_ms);
+    }
     s_xr_stereo = s_xr_cinema = s_xr_spoilt = s_xr_noviews = 0;
     s_xr_cpu_ms = 0.0;
     s_gpu_n = 0;

@@ -423,25 +423,32 @@ static const char s_vk_clip_free[] =
 int nv2a_shader_vk;
 int nv2a_shader_depth_clamp;
 
-const char *nv2a_gl_vsh_prelude(void)
+static const char *vsh_prelude_mode(int multiview)
 {
     if (nv2a_shader_vk) {
-        static char *pre[4];
+        static char *pre[8];
         /* RECOMP_STEREO_PROBE: the eye block right after #version. */
         static const char eye[] =
             "layout(push_constant) uniform NvEye { mat4 m; vec4 mode; } nv2a_eye;\n"
             "vec4 nv2a_clipc; bool nv2a_cap;\n";
-        int dc = nv2a_shader_depth_clamp != 0, k = dc + (nv2a_shader_stereo ? 2 : 0);
+        static const char mv_eye[] =
+            "#extension GL_EXT_multiview : require\n"
+            "layout(push_constant) uniform NvEyes { mat4 m[2]; } nv2a_eyes;\n"
+            "layout(constant_id = 0) const bool nv2a_eye_h1 = false;\n"
+            "vec4 nv2a_clipc; bool nv2a_cap;\n";
+        const char *decl = multiview ? mv_eye : eye;
+        int dc = nv2a_shader_depth_clamp != 0;
+        int k = dc + (nv2a_shader_stereo ? 2 : 0) + (multiview ? 4 : 0);
         if (!pre[k]) {
             const char *clip = dc ? s_vk_clip_free : s_vk_clip_clamp;
             const char *first = strchr(s_vk_prelude, '\n') + 1;
             size_t a = sizeof s_vk_prelude - 1, c = strlen(clip), v = (size_t)(first - s_vk_prelude);
-            size_t e = nv2a_shader_stereo ? sizeof eye - 1 : 0;
+            size_t e = nv2a_shader_stereo ? strlen(decl) : 0;
             pre[k] = (char *)malloc(a + e + c + 1);
             if (!pre[k])
                 return s_vk_prelude;
             memcpy(pre[k], s_vk_prelude, v);
-            memcpy(pre[k] + v, eye, e);
+            memcpy(pre[k] + v, decl, e);
             memcpy(pre[k] + v + e, first, a - v);
             memcpy(pre[k] + a + e, clip, c + 1);
         }
@@ -520,6 +527,9 @@ const char *nv2a_gl_vsh_prelude(void)
     "    vT0 = oT0; vT1 = oT1; vT2 = oT2; vT3 = oT3; vFog = oFog.x;\n" \
     "}\n"
 
+const char *nv2a_gl_vsh_prelude(void) { return vsh_prelude_mode(0); }
+const char *nv2a_gl_vsh_multiview_prelude(void) { return vsh_prelude_mode(1); }
+
 /* Stereo: an eye's output from the kept clip position, through the
  * program's own conversion (every FlatOut 2 world program's tail is
  * oPos.xyz = oPos.xyz * c[58] * rcc(oPos.w) + c[59], in that order).
@@ -539,6 +549,19 @@ const char *nv2a_gl_vsh_main_program(void)
     if (nv2a_shader_vk)
         return NV2A_VSH_MAIN("    nv2a_ib = gl_InstanceIndex * 192;\n", "");
     return NV2A_VSH_MAIN("", "");
+}
+
+/* The multiview variant is used only for perspective world draws. The
+ * shared homogeneous-coordinate mode is specialized per pipeline, leaving
+ * exactly two matrices (128 bytes) in the push constant block. */
+const char *nv2a_gl_vsh_multiview_main(void)
+{
+    return NV2A_VSH_MAIN("    nv2a_ib = gl_InstanceIndex * 192; nv2a_cap = false;\n",
+        "    if (nv2a_cap) {\n"
+        "        vec4 E = nv2a_eyes.m[gl_ViewIndex] * (nv2a_eye_h1 ? vec4(nv2a_clipc.xyw, 1.0) : nv2a_clipc);\n"
+        "        oPos.xyz = (E.xyz * c[nv2a_ib + 58].xyz) * nv2a_rcc(E.w) + c[nv2a_ib + 59].xyz;\n"
+        "        oPos.w = E.w;\n"
+        "    }\n");
 }
 
 const char *nv2a_gl_vsh_fixed(void)
