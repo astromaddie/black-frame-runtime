@@ -45,7 +45,7 @@
  *                                    presented surface for fixed eyes, dumped
  *                                    next to RECOMP_GL_DUMP's frames ("Stereo
  *                                    probe" below; _EVERY, _FROM, _IPD, _BIG,
- *                                    _YAW, _SCALE, _DRAWLOG). Instancing off.
+ *                                    _YAW, _SCALE, _DRAWLOG).
  *   RECOMP_XR_MULTIVIEW=1           two-layer world replay (default off; single-sample)
  *   RECOMP_XR_FOVEATION=1|2         native density map: 1 fixed, 2 gaze-aware multiview
  *                                    (default off; fixed fallback without valid gaze)
@@ -2165,7 +2165,7 @@ static VkProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
     if (vkey)
         nv2a_gl_vsh_stereo_info(b->vp_program, b->vp_slots, b->vp_start, &p->st);
     else
-        p->st.screen_offset = p->st.capture_pc = p->st.rows[0] = p->st.rows[1] = p->st.rows[2] = p->st.rows[3] = -1;
+        p->st.screen_scale = p->st.screen_bias = p->st.screen_offset = p->st.capture_pc = p->st.rows[0] = p->st.rows[1] = p->st.rows[2] = p->st.rows[3] = -1;
     if (s_st_probe && vkey)              /* the probe's draw log names programs by vkey: their GLSL file */
         fprintf(stderr, "[stereo] program %08X: vertex shader %016llx.vs (RECOMP_VK_GLSL_DUMP), capture %d,"
                 " rows %d %d %d %d\n", (uint32_t)vkey, (unsigned long long)text_hash(vsrc, GLSLANG_STAGE_VERTEX),
@@ -3477,10 +3477,10 @@ static void attr_to_float4(const Nv2aRawBatch *b, uint32_t a, uint32_t v, float 
  * presented surface are drawn again into eye images of their own (colour,
  * depth, a self-read snapshot) with an eye matrix on world draws (see
  * "Stereo probe: replay"). With the probe off nothing here runs and the
- * shaders' text is as before. Instancing is off while it is on. */
+ * shaders' text is as before. Recorded instances share one eye transform. */
 typedef struct {
     uint8_t  kind;                      /* ST_EV_* */
-    uint8_t  xform, world, self;        /* world: 1 own projection, 2 borrowed; self: stages */
+    uint8_t  xform, world, self;        /* world: 1 own, 2 borrowed, 3 screen depth; self: stages */
     uint8_t  hud, aim_dot;              /* tiny head-fixed dot replaced by hand marker */
     float    box[4];                    /* a 2D draw's NDC box (x0 y0 x1 y1), when known */
     VkSurf  *s; uint32_t s_ident, s_va;
@@ -3517,6 +3517,7 @@ static uint32_t s_st_flush0, s_st_flush_count0[ST_FLUSH_KINDS];
 static uint32_t s_st_stamp;             /* bumped per recorded frame */
 static float    s_st_last_proj[6];      /* the frame's last world draw's projection */
 static int      s_st_have_proj;
+static uint32_t s_st_screen_draws;
 /* upload_vertices' vertex input and buffers, for the draw being recorded */
 static VkVertexInputBindingDescription2EXT s_st_bind[NV2A_RAW_ATTRS];
 static VkVertexInputAttributeDescription2EXT s_st_attr[NV2A_RAW_ATTRS];
@@ -3729,6 +3730,13 @@ static int st_box(const Nv2aRawBatch *b, const int rows[4], int pixel_offset, co
     return 1;
 }
 
+static int st_screen_reproject(const Nv2aVshStereo *st, uint32_t xform,
+                               int depth_test, int blend, int have_projection)
+{
+    return xform == 2 && st->capture_pc < 0 && st->screen_scale >= 0
+        && st->screen_bias >= 0 && depth_test && blend && have_projection;
+}
+
 static void st_rec_draw(const Nv2aRawBatch *b, VkSurf *s, VkDepthBuf *d, const VkProg *p,
                         VkPipeline pipe, const PipeKey *key, const VkDescriptorBufferInfo ub[3],
                         const VkDescriptorImageInfo img[4], VkSurf *const sampled[4],
@@ -3784,6 +3792,34 @@ static void st_rec_draw(const Nv2aRawBatch *b, VkSurf *s, VkDepthBuf *d, const V
     e->blend = r[0x304 / 4]; e->bsrc = r[0x344 / 4]; e->bdst = r[0x348 / 4];
     e->dtest = d && r[0x30C / 4]; e->dwrite = d && r[0x35C / 4];
     e->cmask = r[0x358 / 4];
+    /* Read-only evidence for already-projected, depth-tested effects. No
+     * hash-based classification, guest writes or renderer overrides. */
+    {
+        static int trace = -1;
+        static uint32_t next, shown;
+        if (trace < 0) {
+            const char *value = getenv("RECOMP_XR_EFFECT_TRACE");
+            trace = value && *value == '1';
+        }
+        if (trace && shown < 32 && s_frame >= next && e->dtest && e->blend && s_st_have_proj
+            && p->st.screen_scale >= 0 && p->st.screen_bias >= 0 && b->vp_consts
+            && (b->attr_present & 1) && b->vertex_count) {
+            const float *sc = b->vp_consts[p->st.screen_scale], *bi = b->vp_consts[p->st.screen_bias];
+            next = s_frame + 300; shown++;
+            fprintf(stderr, "[vr-effect] frame=%u prog=%08X surface=%ux%u vertices=%u scale-c=%d bias-c=%d"
+                    " scale=(%.9g,%.9g,%.9g,%.9g) bias=(%.9g,%.9g,%.9g,%.9g) projection=(%.9g,%.9g,%.9g,%.9g,%.9g,%.9g)\n",
+                    s_frame,e->vkey,s->w,s->h,b->vertex_count,p->st.screen_scale,p->st.screen_bias,
+                    sc[0],sc[1],sc[2],sc[3],bi[0],bi[1],bi[2],bi[3],
+                    s_st_last_proj[0],s_st_last_proj[1],s_st_last_proj[2],s_st_last_proj[3],s_st_last_proj[4],s_st_last_proj[5]);
+            for (uint32_t v=0;v<b->vertex_count && v<4;v++) {
+                float a[4];
+                if (b->attr_direct & 1) attr_to_float4(b,0,v,a);
+                else memcpy(a,b->attrs+(size_t)v*NV2A_RAW_ATTRS*4,sizeof a);
+                fprintf(stderr,"[vr-effect] v%u=(%.9g,%.9g,%.9g,%.9g) screen=(%.9g,%.9g,%.9g,%.9g)\n",
+                        v,a[0],a[1],a[2],a[3],a[0]*sc[0]+bi[0],a[1]*sc[1]+bi[1],a[2]*sc[2]+bi[2],a[3]*sc[3]+bi[3]);
+            }
+        }
+    }
     if (b->xform == 2 && b->vp_consts) {
         e->vp[0] = b->vp_consts[58][0]; e->vp[1] = b->vp_consts[58][1];
         e->vp[2] = b->vp_consts[59][0]; e->vp[3] = b->vp_consts[59][1];
@@ -3812,6 +3848,19 @@ static void st_rec_draw(const Nv2aRawBatch *b, VkSurf *s, VkDepthBuf *d, const V
             e->world = 2;
             memcpy(e->proj, s_st_last_proj, sizeof e->proj);
         }
+    }
+    if (st_screen_reproject(&p->st,b->xform,e->dtest,e->blend,s_st_have_proj)) {
+        /* CPU-projected particles still carry surface depth. Their shader
+         * now reconstructs clip coordinates from the actual final pixels;
+         * use the same camera inverse as the world they depth-test against.
+         * HUD and non-depth-tested full-screen composites stay unchanged. */
+        e->world = 3;
+        s_st_screen_draws++;
+        memcpy(e->proj, s_st_last_proj, sizeof e->proj);
+        e->vp[0] = 1.0f; e->vp[1] = -1.0f; /* pixel path handles viewport itself */
+        static uint32_t reported;
+        if (!reported++)
+            fprintf(stderr,"[vr-effect] reprojecting depth-tested affine screen particles; program=%08X\n",e->vkey);
     }
 }
 
@@ -4052,6 +4101,7 @@ static struct {
 static int s_inst_on = -1, s_inst_alt;
 static uint32_t s_inst_why[9];          /* 0 appended or held, 1 regs, 2 full, 3 cb, 4 shape, 5 tex, 6 gen, 7 vertices, 8 other */
 static uint32_t s_st_draws, s_st_calls, s_st_inst;
+static uint32_t s_st_instance_splits;
 
 static void pend_flush(void)
 {
@@ -4112,6 +4162,35 @@ static int pend_eligible(const Nv2aRawBatch *b)
          && vertex_format(b->direct[a].type, b->direct[a].size) == VK_FORMAT_UNDEFINED)
             return 0;
     return 1;
+}
+
+/* A recorded instance run has one eye transform and one world/HUD
+ * classification. Constant-only changes can also change the projection,
+ * viewport or switch this same program to orthographic output. Those must
+ * become separate events, even though the flat shader can instance them.
+ * Keep ordinary translated instances when their recovered projection is
+ * exactly the same; an uncertain decomposition is conservatively split. */
+static int st_instance_projection_matches(const StEv *e, const Nv2aRawBatch *b)
+{
+    float proj[6];
+    int world = 0, got = -1;
+    if (!b->vp_consts || b->xform != 2)
+        return 0;
+    if (e->vp[0] != b->vp_consts[58][0] || e->vp[1] != b->vp_consts[58][1]
+        || e->vp[2] != b->vp_consts[59][0] || e->vp[3] != b->vp_consts[59][1])
+        return 0;
+    if (e->cap_pc >= 0) {
+        if (e->rows[0] >= 0 && e->rows[1] >= 0 && e->rows[2] >= 0 && e->rows[3] >= 0)
+            got = st_camera_projection(b->vp_consts, e->rows, proj);
+        if (got > 0) world = 1;
+        else if (got < 0 && e->rows[3] >= 0 && s_st_have_proj) {
+            world = 2;
+            memcpy(proj, s_st_last_proj, sizeof proj);
+        }
+    }
+    /* Plain draws also share the first event's HUD bounds. Without an
+     * instance-specific bounds record, keep those draws separate. */
+    return world && world == e->world && !memcmp(proj, e->proj, sizeof proj);
 }
 
 static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint32_t max)
@@ -4187,6 +4266,11 @@ static int pend_append(const Nv2aRawBatch *b, int changed)
     }
     if (changed || s_pend.count >= s_pend.max || s_pend.cb_gen != s_cb_gen || !pend_matches(b))
         return 0;
+    if (s_st_rec && (s_pend.ev < 0 || (uint32_t)s_pend.ev >= s_st_n
+        || !st_instance_projection_matches(&s_st_ev[s_pend.ev], b))) {
+        s_st_instance_splits++;
+        return 0;
+    }
     at = (s_f->ring_off + s_ubo_align - 1) & ~(s_ubo_align - 1);
     if (at != s_pend.cat + (VkDeviceSize)s_pend.count * VK_CONST_SIZE
      || at + VK_CONST_SIZE > RING_BYTES)
@@ -7005,6 +7089,12 @@ static void vk_flip(void)
             fprintf(stderr, "[vk] per frame: %u draws -> %u draw calls (%u instances appended)\n",
                     s_st_draws / (s_frame - st_frame), s_st_calls / (s_frame - st_frame),
                     s_st_inst / (s_frame - st_frame));
+            fprintf(stderr, "[vr-instance] %u frames: %u constant-only draws split for stereo projection/classification\n",
+                    s_frame - st_frame, s_st_instance_splits);
+            s_st_instance_splits = 0;
+            fprintf(stderr,"[vr-effect] %u frames: %u depth-tested screen particle draws reprojected\n",
+                    s_frame - st_frame,s_st_screen_draws);
+            s_st_screen_draws=0;
             {
                 uint32_t k, nf = s_frame - st_frame;
                 fprintf(stderr, "[vk] not appended per frame: regs %u, full %u, cb %u, shape %u,"
@@ -7425,7 +7515,7 @@ static void vk_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     (void)s; (void)b;                        /* draw_raw handles every batch */
 }
 
-static const Nv2aBackend s_backend = {
+static Nv2aBackend s_backend = {
     vk_clear,
     vk_draw,
     vk_flip,
@@ -7437,6 +7527,13 @@ static const Nv2aBackend s_backend = {
 void nv2a_vk_install(void)
 {
     extern void (*g_nv2a_overlay_tick)(void);
+    const char *probe = getenv("RECOMP_STEREO_PROBE");
+    if (nvkxr_wanted() || (probe && *probe == '1')) {
+        s_backend.flags |= NV2A_BACKEND_RAW_REPROJECT;
+        fprintf(stderr, "[vr-cull] retaining off-guest-frustum batches for per-eye GPU clipping\n");
+    } else {
+        s_backend.flags &= ~NV2A_BACKEND_RAW_REPROJECT;
+    }
     g_nv2a_overlay_tick = nv2a_vk_overlay_tick;
     nv2a_backend_register(&s_backend);
     fprintf(stderr, "[BOOT] NV2A Vulkan renderer registered\n");

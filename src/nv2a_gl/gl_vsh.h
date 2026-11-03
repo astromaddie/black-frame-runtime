@@ -41,6 +41,7 @@ const char *nv2a_gl_vsh_multiview_main(void);
 typedef struct {
     int capture_pc;
     int screen_offset; /* pixel-space v0.xyz + c[k].xyz, w=c[k].w; -1 if unknown */
+    int screen_scale, screen_bias; /* oPos = v0*c[scale]+c[bias], diagnostic semantics */
     int rows[4];
 } Nv2aVshStereo;
 void nv2a_gl_vsh_stereo_info(const uint32_t (*prog)[4], uint32_t slots, uint32_t start,

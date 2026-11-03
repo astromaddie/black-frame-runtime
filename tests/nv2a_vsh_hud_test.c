@@ -53,6 +53,28 @@ int main(void)
     p[2][3] = (12u << 20) | (1u << 16) | 1; assert(offset(p) == -1); /* ILU R12 */
     program(p, 191); p[1][3] = 0; assert(offset(p) == -1); /* no complete position */
     program(p, 191); p[2][3] &= ~1u; assert(offset(p) == -1); /* no end */
+    {
+        /* Observed affine particle position, independent of its hash. */
+        uint32_t a[4][4]={{0,0x0020121B,0x0836106C,0x2070F848},
+            {0,0x004C401B,0x0836186C,0x2F200FF8},
+            {0,0x006C201B,0x2436106C,0x3070F800},
+            {0,0x0020061B,0x0836106C,0x2070F819}};
+        Nv2aVshStereo st;
+        nv2a_gl_vsh_stereo_info(a,4,0,&st);
+        assert(st.capture_pc==-1 && st.screen_scale==98 && st.screen_bias==97);
+        assert(nv2a_gl_vsh_program(a,4,0,glsl,sizeof glsl)>0);
+        assert(strstr(glsl,"m = A * B;") && strstr(glsl,"oPos.xyzw = (m).xyzw;"));
+        a[1][1]=(a[1][1]&~(255u<<13))|(120u<<13);
+        a[2][1]=(a[2][1]&~(255u<<13))|(121u<<13);
+        nv2a_gl_vsh_stereo_info(a,4,0,&st);
+        assert(st.screen_scale==120 && st.screen_bias==121);
+        a[2][2]^=1u<<10; /* negated bias is not this semantic shape */
+        nv2a_gl_vsh_stereo_info(a,4,0,&st);assert(st.screen_scale==-1);
+        a[2][2]^=1u<<10;a[2][3]|=1u<<1;
+        nv2a_gl_vsh_stereo_info(a,4,0,&st);assert(st.screen_scale==-1);
+        a[2][3]&=~(1u<<1);a[3][3]&=~(3u<<3); /* later position overwrite */
+        nv2a_gl_vsh_stereo_info(a,4,0,&st);assert(st.screen_scale==-1);
+    }
     puts("HUD position semantics: known pixel offset accepted; ambiguous writes remain inline");
     return 0;
 }

@@ -3201,7 +3201,8 @@ static void cull_report(void)
             "%u attribute, %u behind the eye; check mismatches %u | same as previous: %u all, "
             "%u but constants, %u but constants+vertices\n",
             s_cull.draws / frames, s_cull.tested / frames, s_cull.culled / frames,
-            s_cull.on ? " (skipped)" : " (drawn)", s_cull.inelig_prog / frames,
+            s_backend && (s_backend->flags & NV2A_BACKEND_RAW_REPROJECT) ? " (retained for reprojection)"
+                : s_cull.on ? " (skipped)" : " (drawn)", s_cull.inelig_prog / frames,
             s_cull.inelig_attr / frames, s_cull.behind / frames, s_cull.check_bad,
             s_cull.same_all / frames, s_cull.same_but_consts / frames, s_cull.same_but_verts / frames);
     s_cull.draws = s_cull.tested = s_cull.culled = s_cull.inelig_prog = s_cull.inelig_attr = 0;
@@ -3253,6 +3254,7 @@ static void cull_merge_stats(uint32_t lo, uint32_t nv)
 static int cull_batch(uint32_t lo, uint32_t nv)
 {
     int vp, off;
+    int reproject = s_backend && (s_backend->flags & NV2A_BACKEND_RAW_REPROJECT);
 
     if (s_cull.on < 0) {
         s_cull.on = cull_env("RECOMP_CULL", 1);
@@ -3263,7 +3265,7 @@ static int cull_batch(uint32_t lo, uint32_t nv)
         s_cull.draws++;
         cull_report();
     }
-    if (!s_cull.on && !s_cull.stats)
+    if ((!s_cull.on || reproject) && !s_cull.stats)
         return 0;
     {
         struct timespec t0, t1;
@@ -3293,7 +3295,7 @@ static int cull_batch(uint32_t lo, uint32_t nv)
     }
     if (s_cull.stats && !off)
         cull_merge_stats(lo, nv);
-    return off && s_cull.on;
+    return off && s_cull.on && !reproject;
 }
 
 /* Hand the batch to a GPU back end as raw NV2A state (see Nv2aRawBatch).

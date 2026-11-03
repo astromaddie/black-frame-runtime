@@ -209,6 +209,38 @@ static int screen_offset(const uint32_t (*prog)[4], uint32_t slots, uint32_t sta
     return -1;
 }
 
+/* Recognize the complete affine screen-position program, without assuming
+ * what its input z/w mean. The renderer separately gates reprojection on
+ * depth testing, blending and an available world camera projection. */
+static void screen_affine(const uint32_t (*prog)[4], uint32_t slots, uint32_t start,
+                          int *scale, int *bias)
+{
+    int tmp = -1, sc = -1, bi = -1;
+    *scale = *bias = -1;
+    for (uint32_t pc = start; pc < slots; pc++) {
+        const uint32_t *t = prog[pc];
+        uint32_t mac=f(t,1,21,4), mask=f(t,3,12,4), tm=f(t,3,24,4), rd=f(t,3,20,4);
+        uint32_t ci=f(t,1,13,8);
+        if (f(t,1,25,3) || (mask && !f(t,3,11,1)) || (tm && rd==12)) return;
+        if (tm) {
+            if (tmp>=0 || tm!=15 || rd>=12 || mac!=2 || ci>=192 || f(t,3,1,1)
+                || f(t,2,26,2)!=2 || f(t,1,9,4)!=0 || f(t,1,8,1) || f(t,1,0,8)!=0x1b
+                || f(t,2,11,2)!=3 || f(t,2,25,1) || f(t,2,17,8)!=0x1b) return;
+            tmp=(int)rd; sc=(int)ci;
+        }
+        if (mask && f(t,3,3,8)==0) {
+            if (bi>=0 || tmp<0 || mask!=15 || mac!=3 || ci>=192 || f(t,3,1,1) || f(t,3,2,1)
+                || f(t,2,26,2)!=1 || (int)f(t,2,28,4)!=tmp || f(t,1,8,1) || f(t,1,0,8)!=0x1b
+                || f(t,3,28,2)!=3 || f(t,2,10,1) || f(t,2,2,8)!=0x1b) return;
+            bi=(int)ci;
+        }
+        if (f(t,3,0,1)) {
+            if (sc>=0 && bi>=0) { *scale=sc; *bias=bi; }
+            return;
+        }
+    }
+}
+
 void nv2a_gl_vsh_stereo_info(const uint32_t (*prog)[4], uint32_t slots, uint32_t start,
                              Nv2aVshStereo *out)
 {
@@ -216,6 +248,7 @@ void nv2a_gl_vsh_stereo_info(const uint32_t (*prog)[4], uint32_t slots, uint32_t
     int i;
     out->capture_pc = -1;
     out->screen_offset = screen_offset(prog, slots, start);
+    screen_affine(prog, slots, start, &out->screen_scale, &out->screen_bias);
     for (i = 0; i < 4; i++)
         out->rows[i] = -1;
     for (pc = start; pc < slots; pc++) {
@@ -248,11 +281,13 @@ int nv2a_gl_vsh_program(const uint32_t (*prog)[4], uint32_t slots,
     uint32_t pc;
     int writes_consts = 0;
     int eye_pc = -1;
+    int screen_eye = 0;
 
     if (nv2a_shader_stereo && nv2a_shader_vk) {
         Nv2aVshStereo st;
         nv2a_gl_vsh_stereo_info(prog, slots, start, &st);
         eye_pc = st.capture_pc;
+        screen_eye = eye_pc < 0 && st.screen_scale >= 0 && st.screen_bias >= 0;
     }
 
     for (pc = start; pc < slots; pc++) {
@@ -349,6 +384,14 @@ int nv2a_gl_vsh_program(const uint32_t (*prog)[4], uint32_t slots,
         if (f(t, 3, 0, 1))                          /* FINAL */
             break;
     }
+    if (screen_eye)
+        /* These vertices are already projected. Preserve their actual
+         * surface depth and undo only the surface viewport here; the
+         * recorded draw supplies the game projection inverse per eye. */
+        emit(&o, "    float ew = abs(oPos.w) < 1e-6 ? 1e-6 : oPos.w;\n"
+                 "    nv2a_clipc = vec4((oPos.x*u_aa.x*u_surf.x-1.0)*ew,\n"
+                 "                       (1.0-oPos.y*u_aa.y*u_surf.y)*ew, oPos.z*u_surf.z*ew, ew);\n"
+                 "    nv2a_cap = true; nv2a_screen_cap = true;\n");
     emit(&o, "}\n");
     return o.overflow ? -1 : (int)(cap - o.left);
 }
@@ -470,12 +513,12 @@ static const char *vsh_prelude_mode(int multiview)
         /* RECOMP_STEREO_PROBE: the eye block right after #version. */
         static const char eye[] =
             "layout(push_constant) uniform NvEye { mat4 m; vec4 mode; } nv2a_eye;\n"
-            "vec4 nv2a_clipc; bool nv2a_cap;\n";
+            "vec4 nv2a_clipc; bool nv2a_cap; bool nv2a_screen_cap;\n";
         static const char mv_eye[] =
             "#extension GL_EXT_multiview : require\n"
             "layout(push_constant) uniform NvEyes { mat4 m[2]; } nv2a_eyes;\n"
             "layout(constant_id = 0) const bool nv2a_eye_h1 = false;\n"
-            "vec4 nv2a_clipc; bool nv2a_cap;\n";
+            "vec4 nv2a_clipc; bool nv2a_cap; bool nv2a_screen_cap;\n";
         const char *decl = multiview ? mv_eye : eye;
         int dc = nv2a_shader_depth_clamp != 0;
         int k = dc + (nv2a_shader_stereo ? 2 : 0) + (multiview ? 4 : 0);
@@ -575,17 +618,25 @@ const char *nv2a_gl_vsh_multiview_prelude(void) { return vsh_prelude_mode(1); }
  * oPos.xyz = oPos.xyz * c[58] * rcc(oPos.w) + c[59], in that order).
  * mode.y != 0: m takes (x, y, w, 1), the position's homogeneous 1 assumed
  * rather than recovered from z. */
+#define NV2A_EYE_WRITE \
+    "        if (nv2a_screen_cap) {\n" \
+    "            vec3 n = E.xyz * nv2a_rcc(E.w);\n" \
+    "            oPos.xyz = vec3((n.x+1.0)/(u_surf.x*u_aa.x), (1.0-n.y)/(u_surf.y*u_aa.y), n.z/u_surf.z);\n" \
+    "        } else {\n" \
+    "            oPos.xyz = (E.xyz * c[nv2a_ib + 58].xyz) * nv2a_rcc(E.w) + c[nv2a_ib + 59].xyz;\n" \
+    "        }\n" \
+    "        oPos.w = E.w;\n"
+
 #define NV2A_EYE_TAIL \
     "    if (nv2a_eye.mode.x != 0.0 && nv2a_cap) {\n" \
     "        vec4 E = nv2a_eye.m * (nv2a_eye.mode.y != 0.0 ? vec4(nv2a_clipc.xyw, 1.0) : nv2a_clipc);\n" \
-    "        oPos.xyz = (E.xyz * c[nv2a_ib + 58].xyz) * nv2a_rcc(E.w) + c[nv2a_ib + 59].xyz;\n" \
-    "        oPos.w = E.w;\n" \
+    NV2A_EYE_WRITE \
     "    }\n"
 
 const char *nv2a_gl_vsh_main_program(void)
 {
     if (nv2a_shader_vk && nv2a_shader_stereo)
-        return NV2A_VSH_MAIN("    nv2a_ib = gl_InstanceIndex * 192; nv2a_cap = false;\n", NV2A_EYE_TAIL);
+        return NV2A_VSH_MAIN("    nv2a_ib = gl_InstanceIndex * 192; nv2a_cap = false; nv2a_screen_cap = false;\n", NV2A_EYE_TAIL);
     if (nv2a_shader_vk)
         return NV2A_VSH_MAIN("    nv2a_ib = gl_InstanceIndex * 192;\n", "");
     return NV2A_VSH_MAIN("", "");
@@ -596,11 +647,10 @@ const char *nv2a_gl_vsh_main_program(void)
  * exactly two matrices (128 bytes) in the push constant block. */
 const char *nv2a_gl_vsh_multiview_main(void)
 {
-    return NV2A_VSH_MAIN("    nv2a_ib = gl_InstanceIndex * 192; nv2a_cap = false;\n",
+    return NV2A_VSH_MAIN("    nv2a_ib = gl_InstanceIndex * 192; nv2a_cap = false; nv2a_screen_cap = false;\n",
         "    if (nv2a_cap) {\n"
         "        vec4 E = nv2a_eyes.m[gl_ViewIndex] * (nv2a_eye_h1 ? vec4(nv2a_clipc.xyw, 1.0) : nv2a_clipc);\n"
-        "        oPos.xyz = (E.xyz * c[nv2a_ib + 58].xyz) * nv2a_rcc(E.w) + c[nv2a_ib + 59].xyz;\n"
-        "        oPos.w = E.w;\n"
+        NV2A_EYE_WRITE
         "    }\n");
 }
 

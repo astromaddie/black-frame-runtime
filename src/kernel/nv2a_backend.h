@@ -184,6 +184,10 @@ typedef struct {
  * which the back end unpacks itself. Without it CMP goes through the
  * converter, every draw, and such draws cannot be merged. */
 #define NV2A_BACKEND_RAW_CMP    0x2u
+/* Raw draws will be reprojected into views different from the guest camera.
+ * Keep batches outside the guest clip rectangle; the backend clips each
+ * actual view on the GPU. This does not disable face/depth/stencil tests. */
+#define NV2A_BACKEND_RAW_REPROJECT 0x4u
 
 /* Optional, set by the game project: sees every raw batch just before the
  * back end gets it and may change it. attrs is rb->attrs, writable; an
