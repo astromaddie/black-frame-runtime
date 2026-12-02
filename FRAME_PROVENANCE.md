@@ -16,7 +16,7 @@ when importing specific fixes from it or other XboxRecomp forks.
 ## MCPX GP/EP DSP processor
 
 The portable DSP56300 interpreter and GP/EP adapter are imported from the
-tracked `xboxrecomp/` tree of `/Users/mads/code/tron2-xboxrecomp` at commit
+tracked `xboxrecomp/` tree of `tron2-xboxrecomp` at commit
 `f045c279c381c757762beb3b07a97cfb127bc99c`. The DSP integration in that tree
 was committed at `fed3ff77988f3efe6d523db880cb477b27fdf9d1`.
 
