@@ -40,9 +40,26 @@ endif()
 # off without it): Linux, with the Khronos OpenXR loader.
 option(NV2A_VK_XR "Build OpenXR into the Vulkan renderer (Linux)" OFF)
 if(NV2A_VK_XR AND NOT NINTENDO_SWITCH)
-    find_package(OpenXR CONFIG REQUIRED)
+    find_package(OpenXR CONFIG QUIET)
     set(NV2A_VK_OPENXR_LOADER "" CACHE FILEPATH
         "Optional shared OpenXR loader instead of the package's loader archive")
+    if(NOT TARGET OpenXR::openxr_loader)
+        # No OpenXR package installed (the Steam Frame has none): use the
+        # bundled Khronos headers and a shared loader, by default SteamVR's.
+        if(NOT NV2A_VK_OPENXR_LOADER AND EXISTS "/opt/steamvr/bin/linuxarm64/libopenxr_loader.so")
+            set(NV2A_VK_OPENXR_LOADER "/opt/steamvr/bin/linuxarm64/libopenxr_loader.so"
+                CACHE FILEPATH "Optional shared OpenXR loader" FORCE)
+        endif()
+        if(NOT NV2A_VK_OPENXR_LOADER)
+            message(FATAL_ERROR "No OpenXR CMake package found. Install one, or set "
+                "NV2A_VK_OPENXR_LOADER to a libopenxr_loader.so(.1); the headers are bundled.")
+        endif()
+        add_library(OpenXR::openxr_loader UNKNOWN IMPORTED)
+        set_target_properties(OpenXR::openxr_loader PROPERTIES
+            IMPORTED_LOCATION "${NV2A_VK_OPENXR_LOADER}"
+            INTERFACE_INCLUDE_DIRECTORIES
+                "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/openxr-headers/include")
+    endif()
     set(_nvkxr_loader OpenXR::openxr_loader)
     if(NV2A_VK_OPENXR_LOADER)
         if(NOT EXISTS "${NV2A_VK_OPENXR_LOADER}")
